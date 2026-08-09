@@ -1,3 +1,38 @@
+# ===== Rust / Cargo =====
+# 编译产物（cargo 默认输出目录）
 /target
-.workbuddy/
+# 旧式 cargo 布局（兼容）
+debug/
+# rustfmt 备份
+**/*.rs.bk
+
+# 说明：本仓库是二进制 crate，Cargo.lock 有意纳入版本控制（非库项目），故不忽略。
+
+# ===== 构建 / 测试副本 =====
+# 本地测试用的 exe 副本（从 target 拷出，便于绕过 Defender 拦截）
 _test_nodll/
+
+# ===== 编辑器 / IDE =====
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ===== 操作系统 =====
+# Windows
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+# macOS
+.DS_Store
+.AppleDouble
+# Linux
+*~
+.fuse_hidden*
+
+# ===== 本地环境变量 / 配置 =====
+.env
+.env.local
+
+# ===== WorkBuddy 智能体记忆（非源码，不入库） =====
+.workbuddy/
