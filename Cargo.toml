@@ -1,0 +1,34 @@
+[package]
+name = "fastboot-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+
+[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Devices_Usb",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_System_IO",
+]
+
+# 开发构建：编译速度最快、调试信息全开、体积最大
+[profile.dev]
+opt-level = 0
+debug = true
+incremental = true
+
+# 发布构建：编译最慢、调试全关、反逆向、性能最高、体积最小
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
