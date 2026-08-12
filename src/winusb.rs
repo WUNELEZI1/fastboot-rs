@@ -1194,13 +1194,18 @@ impl WinUsbDataDownload<'_> {
 
 // ==================== 连接实现 ====================
 
-/// 打开设备接口，尝试 WinUSB；失败则走 androidusb.sys 复合管道路径
+/// 打开设备接口：优先尝试 WinUSB（裸接口 + WinUsb_Initialize）；
+/// 若裸接口无法打开（androidusb.sys 常拒绝裸接口 I/O，错误码 5）或 WinUSB 初始化
+/// 失败，则回退到 androidusb.sys 复合管道路径（直接打开 <接口>\PIPE_<NN>）。
 unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient> {
     let path_w: Vec<u16> = info
         .device_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+
+    // 尝试以 WinUSB 方式打开裸接口。部分驱动（如某些 androidusb.sys 配置、WinUSB 设备）
+    // 允许直接对裸接口做 WinUsb_Initialize；若不允许会返回 INVALID_HANDLE_VALUE（错误码 5）。
     let interface = CreateFileW(
         path_w.as_ptr(),
         GENERIC_READ | GENERIC_WRITE,
@@ -1210,61 +1215,59 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
         0,
         std::ptr::null_mut(),
     );
-    if interface == INVALID_HANDLE_VALUE {
-        let err = GetLastError();
-        anyhow::bail!(
-            "无法打开 Fastboot 设备接口 (错误码: {}{})",
-            err,
-            if err == 5 {
-                "：访问被拒绝，设备可能正在重启或正被其他程序占用"
-            } else {
-                ""
+
+    if interface != INVALID_HANDLE_VALUE {
+        // 尝试 WinUSB（系统 winusb.dll，零额外文件）
+        let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
+        if WinUsb_Initialize(interface, &mut winusb_handle) == TRUE {
+            let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
+            if WinUsb_QueryInterfaceSettings(winusb_handle, 0, &mut if_desc) == TRUE {
+                let mut read_pipe: u8 = 0;
+                let mut write_pipe: u8 = 0;
+                for i in 0..if_desc.bNumEndpoints {
+                    let mut pipe: WINUSB_PIPE_INFORMATION = std::mem::zeroed();
+                    if WinUsb_QueryPipe(winusb_handle, 0, i, &mut pipe) == TRUE {
+                        if pipe.PipeId & 0x80 != 0 {
+                            read_pipe = pipe.PipeId;
+                        } else {
+                            write_pipe = pipe.PipeId;
+                        }
+                    }
+                }
+                if read_pipe != 0 && write_pipe != 0 {
+                    return Ok(WinUsbFastbootClient {
+                        transport: Transport::WinUsb {
+                            interface,
+                            handle: winusb_handle,
+                            read_pipe,
+                            write_pipe,
+                        },
+                        max_out: 1024 * 1024,
+                        max_in: 1024,
+                    });
+                }
             }
+            // 能打开但无法取得可用读写管道：释放 WinUSB 句柄，回退复合路径
+            WinUsb_Free(winusb_handle);
+        }
+        // 裸接口无法用于 WinUSB（androidusb.sys 拒绝裸接口 I/O 等），关闭后走复合管道路径。
+        // 复合路径会自行打开 <接口>\PIPE_<NN>，无需保留该裸接口句柄。
+        CloseHandle(interface);
+    } else {
+        debug!(
+            "裸接口打开失败 (错误码: {})，回退到 androidusb.sys 复合管道路径",
+            GetLastError()
         );
     }
 
-    // 尝试 WinUSB（系统 winusb.dll，零额外文件）
-    let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
-    if WinUsb_Initialize(interface, &mut winusb_handle) == TRUE {
-        let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
-        if WinUsb_QueryInterfaceSettings(winusb_handle, 0, &mut if_desc) == TRUE {
-            let mut read_pipe: u8 = 0;
-            let mut write_pipe: u8 = 0;
-            for i in 0..if_desc.bNumEndpoints {
-                let mut pipe: WINUSB_PIPE_INFORMATION = std::mem::zeroed();
-                if WinUsb_QueryPipe(winusb_handle, 0, i, &mut pipe) == TRUE {
-                    if pipe.PipeId & 0x80 != 0 {
-                        read_pipe = pipe.PipeId;
-                    } else {
-                        write_pipe = pipe.PipeId;
-                    }
-                }
-            }
-            if read_pipe != 0 && write_pipe != 0 {
-                return Ok(WinUsbFastbootClient {
-                    transport: Transport::WinUsb {
-                        interface,
-                        handle: winusb_handle,
-                        read_pipe,
-                        write_pipe,
-                    },
-                    max_out: 1024 * 1024,
-                    max_in: 1024,
-                });
-            }
-        }
-        // 查询失败则释放，回退到复合路径
-        WinUsb_Free(winusb_handle);
-    }
-
-    // androidusb.sys 复合路径：发现端点并打开管道
+    // androidusb.sys 复合路径：发现端点并直接打开 <接口路径>\PIPE_<NN> 管道
     let (out_index, in_index) = discover_endpoints(info.vendor_id, info.product_id, info.devinst)?;
     let read_pipe = open_pipe(&info.device_name, in_index)?;
     let write_pipe = open_pipe(&info.device_name, out_index)?;
 
     Ok(WinUsbFastbootClient {
         transport: Transport::Composite {
-            interface,
+            interface: INVALID_HANDLE_VALUE,
             read_pipe,
             write_pipe,
         },
