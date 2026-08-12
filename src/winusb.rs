@@ -26,8 +26,8 @@ use windows_sys::Win32::Devices::Usb::{
     USB_DESCRIPTOR_REQUEST, USB_DESCRIPTOR_REQUEST_0, USB_INTERFACE_DESCRIPTOR,
     USB_INTERFACE_DESCRIPTOR_TYPE, USB_ENDPOINT_DESCRIPTOR_TYPE, USB_NODE_CONNECTION_INFORMATION_EX,
     USB_STRING_DESCRIPTOR, USB_STRING_DESCRIPTOR_TYPE, WINUSB_INTERFACE_HANDLE,
-    WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_Initialize, WinUsb_QueryInterfaceSettings,
-    WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_WritePipe,
+    WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetAssociatedInterface, WinUsb_Initialize,
+    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_WritePipe,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DEVPROPKEY, FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
@@ -1195,14 +1195,132 @@ impl WinUsbDataDownload<'_> {
 
 // ==================== 连接实现 ====================
 
+/// 查询某个 WinUSB 接口（由 iface 索引，0=主接口）的批量读写管道。
+/// 找到则返回 (read_pipe_id, write_pipe_id)，否则 None。
+unsafe fn query_pipes(handle: WINUSB_INTERFACE_HANDLE, iface: u8) -> Option<(u8, u8)> {
+    let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
+    if WinUsb_QueryInterfaceSettings(handle, iface, &mut if_desc) != TRUE {
+        return None;
+    }
+    let mut read_pipe: u8 = 0;
+    let mut write_pipe: u8 = 0;
+    for i in 0..if_desc.bNumEndpoints {
+        let mut pipe: WINUSB_PIPE_INFORMATION = std::mem::zeroed();
+        if WinUsb_QueryPipe(handle, iface, i, &mut pipe) == TRUE {
+            if pipe.PipeId & 0x80 != 0 {
+                read_pipe = pipe.PipeId;
+            } else {
+                write_pipe = pipe.PipeId;
+            }
+        }
+    }
+    if read_pipe != 0 && write_pipe != 0 {
+        Some((read_pipe, write_pipe))
+    } else {
+        None
+    }
+}
+
+/// 以 WinUSB 方式打开一个设备接口路径，返回可用的客户端。
+///
+/// 打开策略（对齐 libusb 的 WinUSB 后端做法）：
+/// 1. 先尝试 `GENERIC_READ | GENERIC_WRITE`；若驱动仅授予写权限（常见于 WinUSB 设备，
+///    此时裸开返回错误码 5 = ERROR_ACCESS_DENIED），回退到 `GENERIC_WRITE`
+///    （WinUSB 仍可在该句柄上做 ReadPipe/WritePipe）。
+/// 2. `WinUsb_Initialize` 后，在接口 0 及其关联接口（复合设备）中查找含读写批量管道的接口。
+///
+/// 任何一步失败都返回 None，并打 `--debug` 日志，供上层回退。
+unsafe fn open_winusb_path(path: &str) -> Option<WinUsbFastbootClient> {
+    let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // 第 1 步：打开设备句柄，GENERIC_READ|GENERIC_WRITE，失败则回退 GENERIC_WRITE
+    let mut h = CreateFileW(
+        pw.as_ptr(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        0,
+        std::ptr::null_mut(),
+    );
+    if h == INVALID_HANDLE_VALUE {
+        let e = GetLastError();
+        debug!("CreateFile(GENERIC_READ|WRITE) 失败 (错误码 {})，重试 GENERIC_WRITE", e);
+        h = CreateFileW(
+            pw.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+    }
+    if h == INVALID_HANDLE_VALUE {
+        debug!("CreateFile 打开失败 (错误码 {})", GetLastError());
+        return None;
+    }
+
+    // 第 2 步：WinUsb_Initialize
+    let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
+    if WinUsb_Initialize(h, &mut winusb_handle) != TRUE {
+        debug!("WinUsb_Initialize 失败 (错误码 {})", GetLastError());
+        CloseHandle(h);
+        return None;
+    }
+
+    // 第 3 步：在接口 0 及关联接口中查找读写管道
+    // 主接口（索引 0）
+    if let Some((read_pipe, write_pipe)) = query_pipes(winusb_handle, 0) {
+        debug!("WinUSB 连接成功 (接口 0, r=0x{:02X} w=0x{:02X})", read_pipe, write_pipe);
+        return Some(WinUsbFastbootClient {
+            transport: Transport::WinUsb {
+                interface: h,
+                handle: winusb_handle,
+                read_pipe,
+                write_pipe,
+            },
+            max_out: 1024 * 1024,
+            max_in: 1024,
+        });
+    }
+
+    // 复合设备：遍历关联接口 1..=15
+    debug!("接口 0 无可用读写管道，尝试关联接口 (WinUsb_GetAssociatedInterface)");
+    for iface in 1u8..=15 {
+        let mut assoc: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
+        if WinUsb_GetAssociatedInterface(winusb_handle, iface, &mut assoc) == TRUE {
+            if let Some((read_pipe, write_pipe)) = query_pipes(assoc, 0) {
+                debug!(
+                    "WinUSB 连接成功 (关联接口 {}, r=0x{:02X} w=0x{:02X})",
+                    iface, read_pipe, write_pipe
+                );
+                return Some(WinUsbFastbootClient {
+                    transport: Transport::WinUsb {
+                        interface: h,
+                        handle: assoc,
+                        read_pipe,
+                        write_pipe,
+                    },
+                    max_out: 1024 * 1024,
+                    max_in: 1024,
+                });
+            }
+            WinUsb_Free(assoc);
+        }
+    }
+
+    debug!("未在任何接口找到可用的读写批量管道");
+    WinUsb_Free(winusb_handle);
+    CloseHandle(h);
+    None
+}
+
 /// 通过 WinUSB 设备接口 (GUID_DEVINTERFACE_USB_DEVICE) 连接设备。
 /// 用于底层驱动为 winusb.sys 的设备（如联发科 k69v1_64_k419）：其 ANDROID_USB_CLASS_ID
-/// 接口无法打开（错误码 5），但 WinUSB 接口可正常通信（原生 fastboot 即走此路径）。
-/// 按 VID/PID 匹配，WinUsb_Initialize 后查找批量读写管道。
-unsafe fn try_connect_winusb_devinterface(
-    vid: u16,
-    pid: u16,
-) -> Option<WinUsbFastbootClient> {
+/// 接口不可打开（错误码 5），但 WinUSB 设备接口可正常通信（原生 fastboot 即走此路径）。
+/// 枚举全部匹配 VID/PID 的接口，逐个尝试 WinUSB 打开（覆盖复合设备多接口情况）。
+unsafe fn try_connect_winusb_devinterface(vid: u16, pid: u16) -> Option<WinUsbFastbootClient> {
     let dev_info = SetupDiGetClassDevsW(
         &GUID_DEVINTERFACE_USB_DEVICE as *const GUID,
         std::ptr::null(),
@@ -1259,141 +1377,41 @@ unsafe fn try_connect_winusb_devinterface(
         }
         let path = read_interface_path(detail);
         let (dvid, dpid) = parse_vid_pid(&path).unwrap_or((0, 0));
-        if dvid != vid || dpid != pid {
+        if dvid != vid || (pid != 0 && dpid != pid) {
             continue;
         }
-        let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        let h = CreateFileW(
-            pw.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        );
-        if h == INVALID_HANDLE_VALUE {
-            continue;
+        debug!("WinUSB 设备接口匹配: {}", path);
+        if let Some(client) = open_winusb_path(&path) {
+            result = Some(client);
+            break;
         }
-        let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
-        if WinUsb_Initialize(h, &mut winusb_handle) == TRUE {
-            let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
-            if WinUsb_QueryInterfaceSettings(winusb_handle, 0, &mut if_desc) == TRUE {
-                let mut read_pipe: u8 = 0;
-                let mut write_pipe: u8 = 0;
-                for i in 0..if_desc.bNumEndpoints {
-                    let mut pipe: WINUSB_PIPE_INFORMATION = std::mem::zeroed();
-                    if WinUsb_QueryPipe(winusb_handle, 0, i, &mut pipe) == TRUE {
-                        if pipe.PipeId & 0x80 != 0 {
-                            read_pipe = pipe.PipeId;
-                        } else {
-                            write_pipe = pipe.PipeId;
-                        }
-                    }
-                }
-                if read_pipe != 0 && write_pipe != 0 {
-                    result = Some(WinUsbFastbootClient {
-                        transport: Transport::WinUsb {
-                            interface: h,
-                            handle: winusb_handle,
-                            read_pipe,
-                            write_pipe,
-                        },
-                        max_out: 1024 * 1024,
-                        max_in: 1024,
-                    });
-                    break;
-                }
-            }
-            if result.is_none() {
-                WinUsb_Free(winusb_handle);
-            }
-        }
-        CloseHandle(h);
     }
     SetupDiDestroyDeviceInfoList(dev_info);
     result
 }
 
-/// 打开设备接口：优先尝试 WinUSB（裸接口 + WinUsb_Initialize）；
-/// 若裸接口无法打开（androidusb.sys 常拒绝裸接口 I/O，错误码 5）或 WinUSB 初始化
-/// 失败，则回退到 androidusb.sys 复合管道路径（直接打开 <接口>\PIPE_<NN>）。
+/// 打开设备接口的连接回退链：
+///   1. ANDROID_USB_CLASS_ID 裸接口（Google 等可直接 WinUsb_Initialize 的设备）
+///   2. GUID_DEVINTERFACE_USB_DEVICE WinUSB 设备接口（联发科等 winusb.sys 设备）
+///   3. androidusb.sys 复合管道路径 <接口>\PIPE_<NN>（最后回退）
 unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient> {
-    let path_w: Vec<u16> = info
-        .device_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // 尝试以 WinUSB 方式打开裸接口。部分驱动（如某些 androidusb.sys 配置、WinUSB 设备）
-    // 允许直接对裸接口做 WinUsb_Initialize；若不允许会返回 INVALID_HANDLE_VALUE（错误码 5）。
-    let interface = CreateFileW(
-        path_w.as_ptr(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
-
-    if interface != INVALID_HANDLE_VALUE {
-        // 尝试 WinUSB（系统 winusb.dll，零额外文件）
-        let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
-        if WinUsb_Initialize(interface, &mut winusb_handle) == TRUE {
-            let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
-            if WinUsb_QueryInterfaceSettings(winusb_handle, 0, &mut if_desc) == TRUE {
-                let mut read_pipe: u8 = 0;
-                let mut write_pipe: u8 = 0;
-                for i in 0..if_desc.bNumEndpoints {
-                    let mut pipe: WINUSB_PIPE_INFORMATION = std::mem::zeroed();
-                    if WinUsb_QueryPipe(winusb_handle, 0, i, &mut pipe) == TRUE {
-                        if pipe.PipeId & 0x80 != 0 {
-                            read_pipe = pipe.PipeId;
-                        } else {
-                            write_pipe = pipe.PipeId;
-                        }
-                    }
-                }
-                if read_pipe != 0 && write_pipe != 0 {
-                    return Ok(WinUsbFastbootClient {
-                        transport: Transport::WinUsb {
-                            interface,
-                            handle: winusb_handle,
-                            read_pipe,
-                            write_pipe,
-                        },
-                        max_out: 1024 * 1024,
-                        max_in: 1024,
-                    });
-                }
-            }
-            // 能打开但无法取得可用读写管道：释放 WinUSB 句柄，回退复合路径
-            WinUsb_Free(winusb_handle);
-        }
-        // 裸接口无法用于 WinUSB（androidusb.sys 拒绝裸接口 I/O 等），关闭后走复合管道路径。
-        // 复合路径会自行打开 <接口>\PIPE_<NN>，无需保留该裸接口句柄。
-        CloseHandle(interface);
-    } else {
-        debug!(
-            "裸接口打开失败 (错误码: {})，回退到 androidusb.sys 复合管道路径",
-            GetLastError()
-        );
+    // 第 1 步：尝试 ANDROID_USB_CLASS_ID 裸接口
+    debug!("尝试 ANDROID_USB_CLASS_ID 裸接口: {}", info.device_name);
+    if let Some(client) = open_winusb_path(&info.device_name) {
+        return Ok(client);
     }
-
-    // 裸接口无法用于 WinUSB 时，通过 WinUSB 设备接口 (GUID_DEVINTERFACE_USB_DEVICE) 连接。
-    // 适用于底层驱动为 winusb.sys 的设备（如联发科）：其 ANDROID_USB_CLASS_ID 接口不可打开，
-    // 但 WinUSB 接口可正常通信（原生 fastboot 即走此路径）。
     debug!(
-        "尝试 WinUSB 设备接口连接 (VID={:04X} PID={:04X})",
+        "ANDROID_USB_CLASS_ID 裸接口不可用，回退 GUID_DEVINTERFACE_USB_DEVICE (VID={:04X} PID={:04X})",
         info.vendor_id, info.product_id
     );
+
+    // 第 2 步：WinUSB 设备接口
     if let Some(client) = try_connect_winusb_devinterface(info.vendor_id, info.product_id) {
-        debug!("WinUSB 设备接口连接成功");
         return Ok(client);
     }
 
-    // androidusb.sys 复合路径（最后回退）：发现端点并直接打开 <接口路径>\PIPE_<NN> 管道
+    // 第 3 步：androidusb.sys 复合管道路径（最后回退）
+    debug!("尝试 androidusb.sys 复合管道路径");
     let (out_index, in_index) = discover_endpoints(info.vendor_id, info.product_id, info.devinst)?;
     let read_pipe = open_pipe(&info.device_name, in_index)?;
     let write_pipe = open_pipe(&info.device_name, out_index)?;
