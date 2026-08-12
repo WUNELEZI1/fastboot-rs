@@ -20,7 +20,8 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::Usb::{
-    GUID_DEVINTERFACE_USB_HUB, IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION,
+    GUID_DEVINTERFACE_USB_DEVICE, GUID_DEVINTERFACE_USB_HUB,
+    IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION,
     IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,     USB_CONFIGURATION_DESCRIPTOR_TYPE,
     USB_DESCRIPTOR_REQUEST, USB_DESCRIPTOR_REQUEST_0, USB_INTERFACE_DESCRIPTOR,
     USB_INTERFACE_DESCRIPTOR_TYPE, USB_ENDPOINT_DESCRIPTOR_TYPE, USB_NODE_CONNECTION_INFORMATION_EX,
@@ -1194,6 +1195,126 @@ impl WinUsbDataDownload<'_> {
 
 // ==================== 连接实现 ====================
 
+/// 通过 WinUSB 设备接口 (GUID_DEVINTERFACE_USB_DEVICE) 连接设备。
+/// 用于底层驱动为 winusb.sys 的设备（如联发科 k69v1_64_k419）：其 ANDROID_USB_CLASS_ID
+/// 接口无法打开（错误码 5），但 WinUSB 接口可正常通信（原生 fastboot 即走此路径）。
+/// 按 VID/PID 匹配，WinUsb_Initialize 后查找批量读写管道。
+unsafe fn try_connect_winusb_devinterface(
+    vid: u16,
+    pid: u16,
+) -> Option<WinUsbFastbootClient> {
+    let dev_info = SetupDiGetClassDevsW(
+        &GUID_DEVINTERFACE_USB_DEVICE as *const GUID,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+    );
+    if dev_info == -1 {
+        return None;
+    }
+    let mut index = 0u32;
+    let mut result: Option<WinUsbFastbootClient> = None;
+    while result.is_none() {
+        let mut iface_data: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+        iface_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+        if SetupDiEnumDeviceInterfaces(
+            dev_info,
+            std::ptr::null(),
+            &GUID_DEVINTERFACE_USB_DEVICE as *const GUID,
+            index,
+            &mut iface_data,
+        ) == FALSE
+        {
+            break;
+        }
+        index += 1;
+
+        let mut req: u32 = 0;
+        SetupDiGetDeviceInterfaceDetailW(
+            dev_info,
+            &iface_data,
+            std::ptr::null_mut(),
+            0,
+            &mut req,
+            std::ptr::null_mut(),
+        );
+        if req == 0 {
+            continue;
+        }
+        let mut detail_buf = vec![0u8; req as usize];
+        let detail = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        let mut devinfo_data: SP_DEVINFO_DATA = std::mem::zeroed();
+        devinfo_data.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+        if SetupDiGetDeviceInterfaceDetailW(
+            dev_info,
+            &iface_data,
+            detail,
+            req,
+            std::ptr::null_mut(),
+            &mut devinfo_data,
+        ) == FALSE
+        {
+            continue;
+        }
+        let path = read_interface_path(detail);
+        let (dvid, dpid) = parse_vid_pid(&path).unwrap_or((0, 0));
+        if dvid != vid || dpid != pid {
+            continue;
+        }
+        let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = CreateFileW(
+            pw.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
+        if WinUsb_Initialize(h, &mut winusb_handle) == TRUE {
+            let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
+            if WinUsb_QueryInterfaceSettings(winusb_handle, 0, &mut if_desc) == TRUE {
+                let mut read_pipe: u8 = 0;
+                let mut write_pipe: u8 = 0;
+                for i in 0..if_desc.bNumEndpoints {
+                    let mut pipe: WINUSB_PIPE_INFORMATION = std::mem::zeroed();
+                    if WinUsb_QueryPipe(winusb_handle, 0, i, &mut pipe) == TRUE {
+                        if pipe.PipeId & 0x80 != 0 {
+                            read_pipe = pipe.PipeId;
+                        } else {
+                            write_pipe = pipe.PipeId;
+                        }
+                    }
+                }
+                if read_pipe != 0 && write_pipe != 0 {
+                    result = Some(WinUsbFastbootClient {
+                        transport: Transport::WinUsb {
+                            interface: h,
+                            handle: winusb_handle,
+                            read_pipe,
+                            write_pipe,
+                        },
+                        max_out: 1024 * 1024,
+                        max_in: 1024,
+                    });
+                    break;
+                }
+            }
+            if result.is_none() {
+                WinUsb_Free(winusb_handle);
+            }
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(dev_info);
+    result
+}
+
 /// 打开设备接口：优先尝试 WinUSB（裸接口 + WinUsb_Initialize）；
 /// 若裸接口无法打开（androidusb.sys 常拒绝裸接口 I/O，错误码 5）或 WinUSB 初始化
 /// 失败，则回退到 androidusb.sys 复合管道路径（直接打开 <接口>\PIPE_<NN>）。
@@ -1260,7 +1381,19 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
         );
     }
 
-    // androidusb.sys 复合路径：发现端点并直接打开 <接口路径>\PIPE_<NN> 管道
+    // 裸接口无法用于 WinUSB 时，通过 WinUSB 设备接口 (GUID_DEVINTERFACE_USB_DEVICE) 连接。
+    // 适用于底层驱动为 winusb.sys 的设备（如联发科）：其 ANDROID_USB_CLASS_ID 接口不可打开，
+    // 但 WinUSB 接口可正常通信（原生 fastboot 即走此路径）。
+    debug!(
+        "尝试 WinUSB 设备接口连接 (VID={:04X} PID={:04X})",
+        info.vendor_id, info.product_id
+    );
+    if let Some(client) = try_connect_winusb_devinterface(info.vendor_id, info.product_id) {
+        debug!("WinUSB 设备接口连接成功");
+        return Ok(client);
+    }
+
+    // androidusb.sys 复合路径（最后回退）：发现端点并直接打开 <接口路径>\PIPE_<NN> 管道
     let (out_index, in_index) = discover_endpoints(info.vendor_id, info.product_id, info.devinst)?;
     let read_pipe = open_pipe(&info.device_name, in_index)?;
     let write_pipe = open_pipe(&info.device_name, out_index)?;
