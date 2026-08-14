@@ -38,13 +38,13 @@ Commands:
   flash <partition> <image>             刷写分区（支持 sparse 镜像）
   erase <partition>                     擦除分区
   format <partition> [<fs-type>]        格式化分区（生成最小 ext4/f2fs 镜像）
-  reboot [<mode>]                       重启（mode: bootloader/recovery/fastboot）
+  reboot [<mode>]                       重启（mode: bootloader/recovery/fastboot/fastbootd）
   reboot-bootloader                     重启到 bootloader
   reboot-recovery                       重启到 recovery
   reboot-fastboot                       重启到 fastbootd（用户空间 fastboot）
   continue                              继续启动（退出 fastboot 模式）
   powerdown                             关机
-  set-active <slot>                     设置活跃槽位
+  set_active <slot>                      设置活跃槽位
   flashing <action>                     解锁/锁定 bootloader
                                          action: unlock | lock | unlock_critical |
                                                 lock_critical | get_unlock_ability
@@ -161,7 +161,7 @@ fn run() -> Result<i32> {
     // 其余命令均需连接设备；先校验命令是否已知
     match sub.as_str() {
         "getvar" | "flash" | "erase" | "format" | "reboot" | "reboot-bootloader"
-        | "reboot-recovery" | "reboot-fastboot" | "continue" | "powerdown" | "set-active"
+        | "reboot-recovery" | "reboot-fastboot" | "continue" | "powerdown" | "set-active" | "set_active"
         | "flashing" | "oem" | "delete-logical-partition" | "resize-logical-partition" => {}
         _ => {
             eprintln!("未知命令: {sub}");
@@ -178,7 +178,7 @@ fn run() -> Result<i32> {
     }
 
     let start_total = Instant::now();
-    dispatch(&mut fb, sub, rest, &slot, start_total)?;
+    dispatch(&mut fb, sub, rest, &slot, &serial, start_total)?;
     Ok(0)
 }
 
@@ -194,6 +194,7 @@ fn dispatch(
     sub: &str,
     rest: &[String],
     slot: &Option<String>,
+    serial: &Option<String>,
     start_total: Instant,
 ) -> Result<()> {
     match sub {
@@ -233,22 +234,35 @@ fn dispatch(
             let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
             // 原生 fastboot 对未知重启目标只是按普通重启处理（进入系统）并回 OKAY，
             // 容易因手误而"悄悄进了系统"。这里给出明确警告，避免用户误以为已重启到目标模式。
-            if !mode.is_empty() && !matches!(mode, "bootloader" | "recovery" | "fastboot") {
+            if !mode.is_empty()
+                && !matches!(mode, "bootloader" | "recovery" | "fastboot" | "fastbootd")
+            {
                 eprintln!(
                     "警告: 未知重启目标 '{mode}'，设备将按普通重启处理（通常会进入系统）。"
                 );
                 eprintln!(
-                    "      有效目标: bootloader / recovery / fastboot（或留空表示普通重启）。"
+                    "      有效目标: bootloader / recovery / fastboot / fastbootd（或留空表示普通重启）。"
                 );
             }
             send_no_resp(fb, &reboot_cmd(mode), start_total)?;
+            // 重启到 bootloader / fastboot / fastbootd 后，设备会重新以 fastboot 模式枚举，
+            // 等待其重新出现（与原生 fastboot 的 "< waiting for any device >" 一致）。
+            if matches!(mode, "bootloader" | "fastboot" | "fastbootd") {
+                wait_for_fastboot_return(serial);
+            }
         }
-        "reboot-bootloader" => send_no_resp(fb, "reboot-bootloader", start_total)?,
+        "reboot-bootloader" => {
+            send_no_resp(fb, "reboot-bootloader", start_total)?;
+            wait_for_fastboot_return(serial);
+        }
         "reboot-recovery" => send_no_resp(fb, "reboot-recovery", start_total)?,
-        "reboot-fastboot" => send_no_resp(fb, "reboot-fastboot", start_total)?,
+        "reboot-fastboot" => {
+            send_no_resp(fb, "reboot:fastboot", start_total)?;
+            wait_for_fastboot_return(serial);
+        }
         "continue" => send_no_resp(fb, "continue", start_total)?,
         "powerdown" => send_no_resp(fb, "powerdown", start_total)?,
-        "set-active" => {
+        "set-active" | "set_active" => {
             let slot_name = rest.first().ok_or_else(|| anyhow::anyhow!("set-active 缺少槽位"))?;
             let start = Instant::now();
             run_command(fb, &format!("set_active:{slot_name}"), start, start_total, true)?;
@@ -363,6 +377,39 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
     Ok(())
 }
 
+/// 重启到 bootloader / fastboot / fastbootd 后，轮询枚举等待设备重新以 Fastboot 模式出现，
+/// 与原生 fastboot 的 "< waiting for any device >" 行为一致：设备先断开（重启中）再重新枚举。
+///
+/// 策略：先等到设备"消失"（确认开始重启），再等到它"重新出现"为 fastboot。
+/// 兼容个别重启后 USB 不主动断开的设备——若已等待超过 8 秒仍可见，也视为就绪。
+fn wait_for_fastboot_return(serial: &Option<String>) {
+    const TIMEOUT_SECS: u64 = 20;
+    eprintln!("< waiting for any device >");
+    let start = Instant::now();
+    let deadline = start + std::time::Duration::from_secs(TIMEOUT_SECS);
+    let mut saw_absent = false;
+    while Instant::now() < deadline {
+        let present = match FastbootClient::enumerate() {
+            Ok(devs) => match serial {
+                Some(s) => devs.iter().any(|d| d.serial_number.as_deref() == Some(s.as_str())),
+                None => !devs.is_empty(),
+            },
+            Err(_) => false,
+        };
+        if present {
+            // 确认是重启后"重新"出现（此前见过断开），或已等待较久（兼容重启后 USB 不主动断开的设备）
+            if saw_absent || start.elapsed() > std::time::Duration::from_secs(8) {
+                eprintln!("设备已就绪");
+                return;
+            }
+        } else {
+            saw_absent = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    eprintln!("（超时：设备未以 Fastboot 模式重新出现，可能已进系统或仍在启动）");
+}
+
 /// 刷写分区：下载镜像 -> 刷写到分区，输出 OKAY + Finished。
 fn flash_partition(
     fb: &mut FastbootClient,
@@ -438,6 +485,8 @@ fn reboot_cmd(mode: &str) -> String {
     match mode {
         "" => "reboot:".to_string(),
         "bootloader" => "reboot-bootloader".to_string(),
+        "recovery" => "reboot:recovery".to_string(),
+        "fastboot" | "fastbootd" => "reboot:fastboot".to_string(),
         other => format!("reboot:{other}"),
     }
 }
