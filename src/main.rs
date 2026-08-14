@@ -403,11 +403,11 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
 
 /// 在 bootloader 模式下尝试用 `reboot:fastboot` 进入 userspace fastbootd 前给出诊断提示。
 ///
-/// 诊断口径（用户经验）：设备是否具备 fastbootd 能力，看它有没有 `super` 动态分区——
+/// 诊断口径：设备是否具备 fastbootd 能力，看它有没有 `super` 动态分区——
 /// 有 super 即为动态分区设备，支持 fastbootd；无 super 则为传统 A/B 或 A-only，无 fastbootd。
-/// 但即便具备能力，当前若处于 bootloader(LK)模式(is-userspace:no)，多数联发科 LK 并不实现
-/// 从 fastboot 直接用 `reboot:fastboot` 切换进 fastbootd，只会退回系统；可靠进入方式是
-/// 在系统内执行 `adb reboot fastboot`。此处提前说清，避免用户误以为工具失效。
+/// 本联发科设备(is-userspace:no, 含 super)经实测支持 `reboot:fastboot`：发送后设备重启，
+/// USB 重枚举（PID 由 bootloader 的 0E8D:201C 变为 fastbootd 的 18D1:4EE0），约需 20 秒
+/// 重新出现，is-userspace 变为 yes。此处提前说清，避免用户误以为工具失效。
 fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     // 当前是否处于 bootloader 模式
     let in_bootloader = match fb.get_var("is-userspace") {
@@ -421,9 +421,9 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     let has_super = fb.get_var("partition-size:super").is_ok();
     if has_super {
         eprintln!("提示: 当前为 bootloader 模式(is-userspace:no)，本设备含 super(动态分区)，");
-        eprintln!("      具备 fastbootd 能力；但多数联发科 LK bootloader 不支持用 reboot:fastboot");
-        eprintln!("      从 fastboot 直接切换进 fastbootd(会退回系统)。可靠进入方式: 在系统内执行");
-        eprintln!("      `adb reboot fastboot`。仍将尝试发送命令。");
+        eprintln!("      支持 `reboot:fastboot` 切换到 userspace fastbootd（设备重枚举后");
+        eprintln!("      is-userspace 变为 yes）。切换后 PID 会变化(如 0E8D:201C -> 18D1:4EE0)，");
+        eprintln!("      USB 重枚举约需 20 秒，请稍候等待设备重新出现。");
     } else {
         eprintln!("提示: 当前为 bootloader 模式，且本设备无 super 分区(非动态分区)，");
         eprintln!("      不支持 userspace fastbootd。reboot:fastboot 不会进入 fastbootd。");
@@ -437,17 +437,28 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
 /// 策略：先等到设备"消失"（确认开始重启），再等到它"重新出现"为 fastboot。
 /// 兼容个别重启后 USB 不主动断开的设备——若已等待超过 8 秒仍可见，也视为就绪。
 fn wait_for_fastboot_return(serial: &Option<String>, target: &str) {
-    const TIMEOUT_SECS: u64 = 20;
+    const TIMEOUT_SECS: u64 = 30;
     eprintln!("< waiting for any device >");
     let start = Instant::now();
     let deadline = start + std::time::Duration::from_secs(TIMEOUT_SECS);
     let mut saw_absent = false;
     while Instant::now() < deadline {
         let present = match FastbootClient::enumerate() {
-            Ok(devs) => match serial {
-                Some(s) => devs.iter().any(|d| d.serial_number.as_deref() == Some(s.as_str())),
-                None => !devs.is_empty(),
-            },
+            Ok(devs) => {
+                if devs.is_empty() {
+                    false
+                } else if matches!(target, "fastboot" | "fastbootd") {
+                    // fastbootd(18D1:4EE0) 描述符通常无 serial，且重启后 PID 变化，
+                    // 无法用原序列号精确匹配，以"任意 fastboot 设备出现"为准
+                    // （与原生 fastboot 行为一致；本设备确能进 fastbootd）。
+                    true
+                } else {
+                    match serial {
+                        Some(s) => devs.iter().any(|d| d.serial_number.as_deref() == Some(s.as_str())),
+                        None => true,
+                    }
+                }
+            }
             Err(_) => false,
         };
         if present {
@@ -463,13 +474,12 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str) {
     }
     eprintln!("（超时：设备未以 Fastboot 模式重新出现）");
     if matches!(target, "fastboot" | "fastbootd") {
-        // 部分设备的 bootloader（尤其联发科 LK）不支持从 bootloader 直接用 'reboot:fastboot'
-        // 进入 userspace fastbootd，会退回普通重启进系统。这是设备固件行为，与原生 fastboot 一致
-        // （原生 fastboot 在该设备上发送同样的 'reboot:fastboot' 也会退回系统）。
-        eprintln!("提示: 该设备的 bootloader 可能不支持用 'reboot:fastboot' 直接进入 fastbootd，");
-        eprintln!("      已退回普通重启（设备现处于 Android 系统，故 'devices' 找不到 Fastboot 设备）。");
-        eprintln!("      如需进入 fastbootd，请在该设备的 Android 系统内执行 `adb reboot fastboot`，");
-        eprintln!("      或改用 `reboot-bootloader` 回到 bootloader 模式。");
+        // 本设备经实测支持 `reboot:fastboot`（曾成功进入 userspace fastbootd，
+        // is-userspace:yes）；若超时多为 USB 重枚举较慢或连接瞬态，而非固件不支持。
+        eprintln!("提示: 设备未能以 fastbootd 模式重新出现。本设备支持 `reboot:fastboot`");
+        eprintln!("      （曾成功进入 userspace fastbootd，is-userspace:yes），若超时多为 USB");
+        eprintln!("      重枚举较慢或连接瞬态；可稍候再试 `devices`。或在 Android 系统内执行");
+        eprintln!("      `adb reboot fastboot` 直接进入 fastbootd。");
     } else {
         eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
     }

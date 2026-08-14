@@ -665,31 +665,133 @@ unsafe fn read_serial_via_fastboot(path: &str) -> Option<String> {
     result
 }
 
-/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（ANDROID_USB_CLASS_ID）
+/// 已知会暴露 Fastboot/Android USB 接口的厂商 VID。
+/// 用于「全接口枚举」路径的预过滤：仅对这些厂商的设备调用 `is_fastboot_interface`
+/// （其内部会 `CreateFile` + `WinUsb_Initialize`），避免对任意 USB 外设（鼠标/键盘/
+/// 摄像头等）做打开尝试——既拖慢枚举，又可能在独占设备上触发 ACCESS_DENIED 重试风暴。
+const FASTBOOT_VIDS: &[u16] = &[
+    0x18D1, // Google
+    0x0E8D, // MediaTek
+    0x04E8, // Samsung
+    0x22B8, // Motorola
+    0x0BB4, // HTC
+    0x0FCE, // Sony Mobile
+    0x12D1, // Huawei
+    0x05C6, // Qualcomm
+    0x1949, // Amazon
+    0x2717, // Xiaomi
+    0x2A70, // OnePlus
+    0x2207, // Rockchip
+    0x1F3A, // Allwinner
+    0x0489, // Foxconn
+    0x0B05, // ASUS
+    0x2916, // Qualcomm (alt)
+    0x2931, // Qualcomm (alt)
+    0x2949, // Qualcomm (alt)
+];
+
+/// 通过 SetupAPI 枚举所有 Fastboot 设备接口。
+///
+/// 两路枚举互补：
+///   1. `ANDROID_USB_CLASS_ID` 裸接口（Google 等单接口设备、联发科 LK bootloader 0E8D:201C）。
+///   2. 枚举「全部设备接口」(GUID=NULL)：复合设备子接口(&MI_xx)、联发科 fastbootd
+///      (18D1:4EE0) 等设备只在全接口枚举中暴露真实 WinUSB 路径，`ANDROID_USB_CLASS_ID`
+///      枚举不到 —— 这正是 `reboot fastboot` 后设备重枚举为新 PID 时本工具一度"看不到"
+///      设备、导致无法重连的根因（官方 fastboot 发同样字节却能进 fastbootd）。
+///
+/// 第 2 路仅补充第 1 路未覆盖的 (VID,PID)，避免同一物理设备被 ANDROID 路径与 MI_xx 路径
+/// 重复列出（否则 `devices` 会显示两次、多设备判定也会误触发）。
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
+    let mut seen_vidpid: std::collections::HashSet<(u16, u16)> = std::collections::HashSet::new();
 
+    // 第 1 路：ANDROID_USB_CLASS_ID
+    for (path, devinst) in collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) {
+        let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
+        if !is_fastboot_interface(&path) {
+            debug!("接口 '{}' 不是 Fastboot 接口（可能是 ADB 等），跳过", path);
+            continue;
+        }
+        let serial = read_serial_via_hub(vid, pid, devinst)
+            .or_else(|| read_serial_walk(devinst))
+            .or_else(|| read_serial_via_fastboot(&path));
+        seen_vidpid.insert((vid, pid));
+        debug!(
+            "设备接口: '{}' VID={:04X} PID={:04X} 序列号={:?}",
+            path, vid, pid, serial
+        );
+        debug!("匹配 Fastboot 设备");
+        devices.push(WinUsbDeviceInfo {
+            vendor_id: vid,
+            product_id: pid,
+            serial_number: serial,
+            device_name: path,
+            devinst,
+            interface_number: 0,
+        });
+    }
+
+    // 第 2 路：全部设备接口（仅补充第 1 路未覆盖的 VID/PID）
+    for (path, devinst) in collect_interface_paths(None) {
+        let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
+        if seen_vidpid.contains(&(vid, pid)) {
+            continue;
+        }
+        if !is_fastboot_interface(&path) {
+            debug!("接口 '{}' 不是 Fastboot 接口（可能是 ADB 等），跳过", path);
+            continue;
+        }
+        let serial = read_serial_via_hub(vid, pid, devinst)
+            .or_else(|| read_serial_walk(devinst))
+            .or_else(|| read_serial_via_fastboot(&path));
+        seen_vidpid.insert((vid, pid));
+        debug!(
+            "设备接口: '{}' VID={:04X} PID={:04X} 序列号={:?}",
+            path, vid, pid, serial
+        );
+        debug!("匹配 Fastboot 设备（全接口枚举补充）");
+        devices.push(WinUsbDeviceInfo {
+            vendor_id: vid,
+            product_id: pid,
+            serial_number: serial,
+            device_name: path,
+            devinst,
+            interface_number: 0,
+        });
+    }
+
+    devices
+}
+
+/// 枚举给定 class GUID（传 `None` 表示全部接口类，须配合 `DIGCF_ALLCLASSES`）下的所有
+/// 设备接口路径及其 `DEVINST`。仅返回已知 Fastboot/Android 厂商(见 `FASTBOOT_VIDS`)的
+/// 接口路径，避免对无关 USB 设备做后续 `is_fastboot_interface` 打开尝试。
+unsafe fn collect_interface_paths(guid: Option<&GUID>) -> Vec<(String, DEVINST)> {
+    let mut out: Vec<(String, DEVINST)> = Vec::new();
+    let flags = if guid.is_some() {
+        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+    } else {
+        DIGCF_ALLCLASSES | DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+    };
     let dev_info = SetupDiGetClassDevsW(
-        &ANDROID_USB_CLASS_ID as *const GUID,
+        guid.map_or(std::ptr::null(), |g| g as *const GUID),
         std::ptr::null(),
         std::ptr::null_mut(),
-        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        flags,
     );
     if dev_info == -1 {
         debug!("SetupDiGetClassDevsW 失败 (错误码: {})", GetLastError());
-        return devices;
+        return out;
     }
 
     let mut index = 0u32;
-    let mut iface_count = 0u32;
     loop {
         let mut iface_data: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
         iface_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-
         if SetupDiEnumDeviceInterfaces(
             dev_info,
             std::ptr::null(),
-            &ANDROID_USB_CLASS_ID as *const GUID,
+            guid.map_or(std::ptr::null(), |g| g as *const GUID),
             index,
             &mut iface_data,
         ) == FALSE
@@ -730,34 +832,11 @@ unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
         }
 
         let path = read_interface_path(detail);
-
-        // 过滤：ANDROID_USB_CLASS_ID 同时覆盖 ADB 接口（二者共享同一 USB 端口与 class GUID）。
-        // 仅当该接口确为 fastboot 标准接口（FF/42/03）时才列入，避免 ADB 模式下误列设备。
-        if !is_fastboot_interface(&path) {
-            debug!("接口 '{}' 不是 Fastboot 接口（可能是 ADB 等），跳过", path);
+        let (vid, _) = parse_vid_pid(&path).unwrap_or((0, 0));
+        if vid == 0 || !FASTBOOT_VIDS.contains(&vid) {
             continue;
         }
-
-        let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
-        let serial = read_serial_via_hub(vid, pid, devinfo_data.DevInst)
-            .or_else(|| read_serial_walk(devinfo_data.DevInst))
-            .or_else(|| read_serial_via_fastboot(&path));
-        iface_count += 1;
-
-        debug!(
-            "设备接口 #{}: '{}' VID={:04X} PID={:04X} 序列号={:?}",
-            iface_count, path, vid, pid, serial
-        );
-        debug!("匹配 Fastboot 设备 (ANDROID_USB_CLASS_ID)");
-
-        devices.push(WinUsbDeviceInfo {
-            vendor_id: vid,
-            product_id: pid,
-            serial_number: serial,
-            device_name: path,
-            devinst: devinfo_data.DevInst,
-            interface_number: 0,
-        });
+        out.push((path, devinfo_data.DevInst));
     }
 
     debug!(
@@ -767,7 +846,7 @@ unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     );
 
     SetupDiDestroyDeviceInfoList(dev_info);
-    devices
+    out
 }
 
 // ==================== 客户端 ====================
