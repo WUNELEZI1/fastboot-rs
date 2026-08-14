@@ -296,6 +296,9 @@ fn dispatch(
             // oem 是意图类命令：设备返回 FAIL（如 "already unlocked"）也是"回答了"，不当作崩溃
             run_command(fb, &format!("oem {cmd}"), start, start_total, false)?;
         }
+        // fastbootd 模式专属命令（bootloader 模式不实现）：在 super 动态分区内
+        // 增删逻辑分区。设备若处于 bootloader 模式，会返回 FAIL（如 "Unknown command"），
+        // 这里用 hard_fail=true 如实上报并以退出码 1 结束，不谎报成功。
         "delete-logical-partition" => {
             let partition =
                 rest.first().ok_or_else(|| anyhow::anyhow!("delete-logical-partition 缺少分区名"))?;
@@ -309,6 +312,8 @@ fn dispatch(
                 true,
             )?;
         }
+        // fastbootd 模式专属命令（同 delete-logical-partition）：调整 super 内逻辑分区大小。
+        // size 支持十进制或 0x 十六进制（parse_size 解析）。
         "resize-logical-partition" => {
             let partition =
                 rest.first().ok_or_else(|| anyhow::anyhow!("resize-logical-partition 缺少分区名"))?;

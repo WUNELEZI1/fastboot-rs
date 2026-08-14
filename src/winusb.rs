@@ -1197,22 +1197,6 @@ impl WinUsbFastbootClient {
         }
     }
 
-    /// 删除逻辑分区（动态分区 super 内）。
-    /// 当前由 main 层 `run_command` 处理，此处保留备用接口并标注；
-    /// 同样需检查响应（非离线命令）。
-    #[allow(dead_code)]
-    pub fn delete_logical_partition(&mut self, partition: &str) -> Result<()> {
-        self.run_cmd_check(&format!("delete-logical-partition:{partition}"))
-    }
-
-    /// 调整逻辑分区大小（动态分区 super 内）。
-    /// 当前由 main 层 `run_command` 处理，此处保留备用接口并标注；
-    /// 同样需检查响应（非离线命令）。
-    #[allow(dead_code)]
-    pub fn resize_logical_partition(&mut self, partition: &str, size: u64) -> Result<()> {
-        self.run_cmd_check(&format!("resize-logical-partition:{partition}:{size}"))
-    }
-
     // ==================== 内部辅助 ====================
 
     /// 启动下载
