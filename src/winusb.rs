@@ -1006,6 +1006,19 @@ impl WinUsbFastbootClient {
         }
     }
 
+    /// 发送一条非离线命令并等待响应，设备返回 FAIL 时返回错误（携带设备原因）。
+    /// 用于 flash/erase 等会改变设备状态的命令：确保设备拒绝（如分区只读、空间不足、
+    /// image 不匹配）时如实报错，而不是像 `send_only` 那样忽略响应、谎报成功。
+    fn run_cmd_check(&mut self, cmd: &str) -> Result<()> {
+        let lines = self.command(cmd)?;
+        for l in &lines {
+            if let ResponseLine::Fail(r) = l {
+                anyhow::bail!("{cmd} 失败: {r}");
+            }
+        }
+        Ok(())
+    }
+
     /// 刷写分区。自动识别 sparse 镜像（Android sparse 格式）并按 chunk 还原写入；
     /// 原始镜像则整体下载后 `flash`。bootloader 在多次 `flash:<part>` 之间保持写入偏移，
     /// 因此每个 chunk 单独 `download`+`flash` 即可顺序写满分区。
@@ -1019,10 +1032,9 @@ impl WinUsbFastbootClient {
         }
     }
 
-    /// 擦除分区
+    /// 擦除分区。erase 非离线命令，需检查设备响应，避免设备拒绝时谎报成功。
     pub fn erase(&mut self, partition: &str) -> Result<()> {
-        self.send_only(&format!("erase:{partition}"))?;
-        Ok(())
+        self.run_cmd_check(&format!("erase:{partition}"))
     }
 
     /// 格式化分区
@@ -1121,7 +1133,10 @@ impl WinUsbFastbootClient {
         let mut dl = self.start_download(data.len() as u32)?;
         dl.send_all(data)?;
         dl.finish()?;
-        self.send_only(&format!("flash:{partition}"))    }
+        // flash 命令：设备返回 OKAY(成功) 或 FAIL(失败)，必须检查响应，
+        // 否则设备拒绝时仍会打印 OKAY + Finished，谎报刷写成功。
+        self.run_cmd_check(&format!("flash:{partition}"))
+    }
 
     /// 以 4 字节填充值展开后分段 download+flash（FILL chunk）。
     fn download_fill(
@@ -1182,13 +1197,21 @@ impl WinUsbFastbootClient {
         }
     }
 
-    /// 删除逻辑分区（动态分区 super 内）
+    /// 删除逻辑分区（动态分区 super 内）。
+    /// 当前由 main 层 `run_command` 处理，此处保留备用接口并标注；
+    /// 同样需检查响应（非离线命令）。
+    #[allow(dead_code)]
     pub fn delete_logical_partition(&mut self, partition: &str) -> Result<()> {
-        self.send_only(&format!("delete-logical-partition:{partition}"))    }
+        self.run_cmd_check(&format!("delete-logical-partition:{partition}"))
+    }
 
-    /// 调整逻辑分区大小（动态分区 super 内）
+    /// 调整逻辑分区大小（动态分区 super 内）。
+    /// 当前由 main 层 `run_command` 处理，此处保留备用接口并标注；
+    /// 同样需检查响应（非离线命令）。
+    #[allow(dead_code)]
     pub fn resize_logical_partition(&mut self, partition: &str, size: u64) -> Result<()> {
-        self.send_only(&format!("resize-logical-partition:{partition}:{size}"))    }
+        self.run_cmd_check(&format!("resize-logical-partition:{partition}:{size}"))
+    }
 
     // ==================== 内部辅助 ====================
 

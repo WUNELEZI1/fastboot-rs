@@ -586,6 +586,10 @@ fn connect_fastboot(serial: &Option<String>) -> Result<FastbootClient> {
             Ok(c) => return Ok(c),
             Err(e) => {
                 last_err = e.to_string();
+                // 多设备问题（需 -s 指定）重试无解，立即结束避免重复打印设备列表
+                if last_err.contains("多个 Fastboot 设备") {
+                    break;
+                }
                 if attempt + 1 < 4 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
@@ -611,7 +615,7 @@ fn try_connect_once(serial: &Option<String>) -> Result<FastbootClient> {
         for d in &devices {
             eprintln!("  {}", d.serial_number.clone().unwrap_or_default());
         }
-        anyhow::bail!("请使用 -s <序列号> 指定要连接的设备")
+        anyhow::bail!("多个 Fastboot 设备，请使用 -s <序列号> 指定要连接的设备")
     } else {
         devices.into_iter().next().unwrap()
     };
