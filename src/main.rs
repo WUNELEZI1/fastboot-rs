@@ -226,9 +226,17 @@ fn dispatch(
             let target = apply_slot(partition, slot);
             let fs_type = rest.get(1).map(|s| s.as_str());
             let start = Instant::now();
-            fb.format_partition(&target, fs_type)?;
-            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
-            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            match fb.format_partition(&target, fs_type) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
         }
         "reboot" => {
             let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
@@ -465,6 +473,7 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str) {
 }
 
 /// 刷写分区：下载镜像 -> 刷写到分区，输出 OKAY + Finished。
+/// 设备拒绝（分区只读 / image 不匹配 / 空间不足等）时按原生 fastboot 格式报错并以退出码 1 结束。
 fn flash_partition(
     fb: &mut FastbootClient,
     partition: &str,
@@ -473,10 +482,18 @@ fn flash_partition(
 ) -> Result<()> {
     let data = fs::read(image)?;
     let start_cmd = Instant::now();
-    fb.flash(partition, &data)?;
-    println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
-    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
-    Ok(())
+    match fb.flash(partition, &data) {
+        Ok(()) => {
+            println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("FAILED (remote: '{e}')");
+            eprintln!("fastboot: error: Command failed");
+            process::exit(1);
+        }
+    }
 }
 
 /// 擦除用户数据分区，等价原生 fastboot 的 -w：

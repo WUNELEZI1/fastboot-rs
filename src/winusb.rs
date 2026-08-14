@@ -1006,14 +1006,16 @@ impl WinUsbFastbootClient {
         }
     }
 
-    /// 发送一条非离线命令并等待响应，设备返回 FAIL 时返回错误（携带设备原因）。
+    /// 发送一条非离线命令并等待响应，设备返回 FAIL 时返回错误（仅携带设备原因字符串，
+    /// 不含命令名前缀，以便上层统一渲染成原生 fastboot 的 "FAILED (remote: '<reason>')"）。
     /// 用于 flash/erase 等会改变设备状态的命令：确保设备拒绝（如分区只读、空间不足、
     /// image 不匹配）时如实报错，而不是像 `send_only` 那样忽略响应、谎报成功。
     fn run_cmd_check(&mut self, cmd: &str) -> Result<()> {
         let lines = self.command(cmd)?;
         for l in &lines {
             if let ResponseLine::Fail(r) = l {
-                anyhow::bail!("{cmd} 失败: {r}");
+                debug!("命令 '{cmd}' 被设备拒绝: {r}");
+                anyhow::bail!("{r}");
             }
         }
         Ok(())
