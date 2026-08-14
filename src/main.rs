@@ -244,6 +244,10 @@ fn dispatch(
                     "      有效目标: bootloader / recovery / fastboot / fastbootd（或留空表示普通重启）。"
                 );
             }
+            // 进入 fastbootd(fastboot/fastbootd 目标)前先做诊断提示，避免误以为工具失效
+            if matches!(mode, "fastboot" | "fastbootd") {
+                hint_reboot_to_fastboot(fb);
+            }
             send_no_resp(fb, &reboot_cmd(mode), start_total)?;
             // 重启到 bootloader / fastboot / fastbootd 后，设备会重新以 fastboot 模式枚举，
             // 等待其重新出现（与原生 fastboot 的 "< waiting for any device >" 一致）。
@@ -257,6 +261,7 @@ fn dispatch(
         }
         "reboot-recovery" => send_no_resp(fb, "reboot-recovery", start_total)?,
         "reboot-fastboot" => {
+            hint_reboot_to_fastboot(fb);
             send_no_resp(fb, "reboot:fastboot", start_total)?;
             wait_for_fastboot_return(serial, "fastboot");
         }
@@ -378,6 +383,36 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
     println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
     fb.close();
     Ok(())
+}
+
+/// 在 bootloader 模式下尝试用 `reboot:fastboot` 进入 userspace fastbootd 前给出诊断提示。
+///
+/// 诊断口径（用户经验）：设备是否具备 fastbootd 能力，看它有没有 `super` 动态分区——
+/// 有 super 即为动态分区设备，支持 fastbootd；无 super 则为传统 A/B 或 A-only，无 fastbootd。
+/// 但即便具备能力，当前若处于 bootloader(LK)模式(is-userspace:no)，多数联发科 LK 并不实现
+/// 从 fastboot 直接用 `reboot:fastboot` 切换进 fastbootd，只会退回系统；可靠进入方式是
+/// 在系统内执行 `adb reboot fastboot`。此处提前说清，避免用户误以为工具失效。
+fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
+    // 当前是否处于 bootloader 模式
+    let in_bootloader = match fb.get_var("is-userspace") {
+        Ok(v) => !v.to_ascii_lowercase().contains("yes"),
+        Err(_) => false, // 设备不支持该变量则无法确定，跳过判断
+    };
+    if !in_bootloader {
+        return; // 已在 fastbootd 模式，reboot:fastboot 可正常重启 fastbootd
+    }
+    // 是否具备 fastbootd 能力：含 super 动态分区即支持
+    let has_super = fb.get_var("partition-size:super").is_ok();
+    if has_super {
+        eprintln!("提示: 当前为 bootloader 模式(is-userspace:no)，本设备含 super(动态分区)，");
+        eprintln!("      具备 fastbootd 能力；但多数联发科 LK bootloader 不支持用 reboot:fastboot");
+        eprintln!("      从 fastboot 直接切换进 fastbootd(会退回系统)。可靠进入方式: 在系统内执行");
+        eprintln!("      `adb reboot fastboot`。仍将尝试发送命令。");
+    } else {
+        eprintln!("提示: 当前为 bootloader 模式，且本设备无 super 分区(非动态分区)，");
+        eprintln!("      不支持 userspace fastbootd。reboot:fastboot 不会进入 fastbootd。");
+        eprintln!("      回到 bootloader 请用 `reboot-bootloader`，进入系统请用 `reboot`。");
+    }
 }
 
 /// 重启到 bootloader / fastboot / fastbootd 后，轮询枚举等待设备重新以 Fastboot 模式出现，
