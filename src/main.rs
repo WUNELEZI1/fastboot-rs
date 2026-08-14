@@ -231,6 +231,16 @@ fn dispatch(
         }
         "reboot" => {
             let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
+            // 原生 fastboot 对未知重启目标只是按普通重启处理（进入系统）并回 OKAY，
+            // 容易因手误而"悄悄进了系统"。这里给出明确警告，避免用户误以为已重启到目标模式。
+            if !mode.is_empty() && !matches!(mode, "bootloader" | "recovery" | "fastboot") {
+                eprintln!(
+                    "警告: 未知重启目标 '{mode}'，设备将按普通重启处理（通常会进入系统）。"
+                );
+                eprintln!(
+                    "      有效目标: bootloader / recovery / fastboot（或留空表示普通重启）。"
+                );
+            }
             send_no_resp(fb, &reboot_cmd(mode), start_total)?;
         }
         "reboot-bootloader" => send_no_resp(fb, "reboot-bootloader", start_total)?,

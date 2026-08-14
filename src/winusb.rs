@@ -925,9 +925,11 @@ impl WinUsbFastbootClient {
     /// 原始镜像则整体下载后 `flash`。bootloader 在多次 `flash:<part>` 之间保持写入偏移，
     /// 因此每个 chunk 单独 `download`+`flash` 即可顺序写满分区。
     pub fn flash(&mut self, partition: &str, image_data: &[u8]) -> Result<()> {
+        // 仅查询一次 max-download-size，并据其作为单次 USB 写入块大小（减少 WritePipe 调用次数）
+        let block = self.safe_block_size();
         match crate::sparse::SparseImage::parse(image_data) {
-            Ok(img) => self.flash_sparse(partition, &img),
-            Err(crate::sparse::SparseError::NotSparse) => self.flash_raw(partition, image_data),
+            Ok(img) => self.flash_sparse(partition, &img, block),
+            Err(crate::sparse::SparseError::NotSparse) => self.flash_raw(partition, image_data, block),
             Err(e) => anyhow::bail!("sparse 镜像解析失败: {e}"),
         }
     }
@@ -982,27 +984,30 @@ impl WinUsbFastbootClient {
     // ==================== sparse / 逻辑分区 辅助 ====================
 
     /// 原始（非 sparse）镜像：按安全块大小分段 download+flash。
-    fn flash_raw(&mut self, partition: &str, data: &[u8]) -> Result<()> {
-        let block = self.safe_block_size();
+    fn flash_raw(&mut self, partition: &str, data: &[u8], block: usize) -> Result<()> {
         let mut off = 0;
         while off < data.len() {
             let n = (data.len() - off).min(block);
-            self.download_and_flash(partition, &data[off..off + n])?;
+            self.download_and_flash(partition, &data[off..off + n], block)?;
             off += n;
         }
         Ok(())
     }
 
     /// sparse 镜像：逐 chunk 还原为字节流并 download+flash（bootloader 追加写入）。
-    fn flash_sparse(&mut self, partition: &str, img: &crate::sparse::SparseImage<'_>) -> Result<()> {
-        let block = self.safe_block_size();
+    fn flash_sparse(
+        &mut self,
+        partition: &str,
+        img: &crate::sparse::SparseImage<'_>,
+        block: usize,
+    ) -> Result<()> {
         for chunk in img.chunks() {
             match chunk {
                 crate::sparse::SparseChunk::Raw(d) => {
                     let mut off = 0;
                     while off < d.len() {
                         let n = (d.len() - off).min(block);
-                        self.download_and_flash(partition, &d[off..off + n])?;
+                        self.download_and_flash(partition, &d[off..off + n], block)?;
                         off += n;
                     }
                 }
@@ -1019,7 +1024,9 @@ impl WinUsbFastbootClient {
     }
 
     /// 下载一段数据并立即 flash 到分区（bootloader 在多次 flash 间保持偏移、顺序追加）。
-    fn download_and_flash(&mut self, partition: &str, data: &[u8]) -> Result<()> {
+    fn download_and_flash(&mut self, partition: &str, data: &[u8], block: usize) -> Result<()> {
+        // 用安全块大小作为单次 USB 写入上限，减少 WritePipe 调用（默认 1MiB 过小）
+        self.max_out = block;
         let mut dl = self.start_download(data.len() as u32)?;
         dl.send_all(data)?;
         dl.finish()?;
@@ -1041,8 +1048,8 @@ impl WinUsbFastbootClient {
         let mut remaining = bytes;
         while remaining > 0 {
             let n = (remaining as usize).min(block);
-            self.download_and_flash(partition, &buf[..n])?;
-            remaining -= n as u64;
+                self.download_and_flash(partition, &buf[..n], block)?;
+                remaining -= n as u64;
         }
         Ok(())
     }
@@ -1053,7 +1060,7 @@ impl WinUsbFastbootClient {
         let mut remaining = bytes;
         while remaining > 0 {
             let n = (remaining as usize).min(block);
-            self.download_and_flash(partition, &zeros[..n])?;
+            self.download_and_flash(partition, &zeros[..n], block)?;
             remaining -= n as u64;
         }
         Ok(())
@@ -1274,17 +1281,33 @@ unsafe fn open_winusb_path(path: &str) -> Option<(WinUsbFastbootClient, bool)> {
     let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
     // 第 1 步：打开设备句柄（必须 FILE_FLAG_OVERLAPPED，理由同上）。
-    let h = CreateFileW(
-        pw.as_ptr(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED,
-        std::ptr::null_mut(),
-    );
+    // 注意：设备刚进入 Fastboot 模式 / 刚插拔时，WinUSB 驱动可能尚未完成绑定，
+    // CreateFile 会短暂返回 ACCESS_DENIED(5)。此时重试若干次即可平滑这一瞬态，
+    // 避免把"驱动未就绪"误判为"非 WinUSB 设备"而放弃整个连接。
+    let mut h = INVALID_HANDLE_VALUE;
+    let mut last_err = 0u32;
+    for _ in 0..4 {
+        h = CreateFileW(
+            pw.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        );
+        if h != INVALID_HANDLE_VALUE {
+            break;
+        }
+        last_err = GetLastError();
+        // 仅对 ACCESS_DENIED 重试（驱动未就绪）；其他错误（如路径不存在=2）立即放弃
+        if last_err != 5 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
     if h == INVALID_HANDLE_VALUE {
-        debug!("CreateFile 打开失败 (错误码 {})", GetLastError());
+        debug!("CreateFile 打开失败 (错误码 {})", last_err);
         return None;
     }
 
@@ -1455,17 +1478,31 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
 
     // 第 3 步：androidusb.sys 复合管道路径（最后回退）
     debug!("尝试 androidusb.sys 复合管道路径");
-    let (out_index, in_index) = discover_endpoints(info.vendor_id, info.product_id, info.devinst)?;
-    let read_pipe = open_pipe(&info.device_name, in_index)?;
-    let write_pipe = open_pipe(&info.device_name, out_index)?;
+    if let Ok((out_index, in_index)) =
+        discover_endpoints(info.vendor_id, info.product_id, info.devinst)
+    {
+        if let Ok(read_pipe) = open_pipe(&info.device_name, in_index) {
+            if let Ok(write_pipe) = open_pipe(&info.device_name, out_index) {
+                return Ok(WinUsbFastbootClient {
+                    transport: Transport::Composite {
+                        interface: INVALID_HANDLE_VALUE,
+                        read_pipe,
+                        write_pipe,
+                    },
+                    max_out: 1024 * 1024,
+                    max_in: 1024,
+                });
+            }
+            CloseHandle(read_pipe);
+        }
+    }
 
-    Ok(WinUsbFastbootClient {
-        transport: Transport::Composite {
-            interface: INVALID_HANDLE_VALUE,
-            read_pipe,
-            write_pipe,
-        },
-        max_out: 1024 * 1024,
-        max_in: 1024,
-    })
+    // 三路回退全部失败：给出清晰、可操作的报错，区分"设备没找到"和"找到了但打不开"。
+    anyhow::bail!(
+        "无法打开 Fastboot 设备接口：设备已发现，但三种打开方式（ANDROID 裸接口 / WinUSB 子接口 / androidusb.sys 管道）均失败。\n\
+         常见原因：\n\
+           1) 设备未处于 Fastboot 模式（确认屏幕显示 fastboot 或 `devices` 能列出）；\n\
+           2) WinUSB 驱动尚未就绪（刚插拔/重启后稍候几秒再试）；\n\
+           3) 接口被其他程序占用（如原生 fastboot、ADB、刷机工具），请关闭后重试。"
+    )
 }
