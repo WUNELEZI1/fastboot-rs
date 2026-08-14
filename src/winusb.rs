@@ -690,22 +690,21 @@ const FASTBOOT_VIDS: &[u16] = &[
     0x2949, // Qualcomm (alt)
 ];
 
-/// 通过 SetupAPI 枚举所有 Fastboot 设备接口。
+/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（单路：`ANDROID_USB_CLASS_ID` 裸接口）。
 ///
-/// 两路枚举互补：
-///   1. `ANDROID_USB_CLASS_ID` 裸接口（Google 等单接口设备、联发科 LK bootloader 0E8D:201C）。
-///   2. 枚举「全部设备接口」(GUID=NULL)：复合设备子接口(&MI_xx)、联发科 fastbootd
-///      (18D1:4EE0) 等设备只在全接口枚举中暴露真实 WinUSB 路径，`ANDROID_USB_CLASS_ID`
-///      枚举不到 —— 这正是 `reboot fastboot` 后设备重枚举为新 PID 时本工具一度"看不到"
-///      设备、导致无法重连的根因（官方 fastboot 发同样字节却能进 fastbootd）。
+/// 实测：联发科 LK bootloader(0E8D:201C) 与 userspace fastbootd(18D1:4EE0) 二者均在该 class
+/// GUID 下被枚举到（fastbootd 的 18D1:4EE0 同样注册了 Android USB 接口类，独立 `devices`
+/// 命令已验证能列出）。故单路即可覆盖本设备的两种模式，无需额外路径。
 ///
-/// 第 2 路仅补充第 1 路未覆盖的 (VID,PID)，避免同一物理设备被 ANDROID 路径与 MI_xx 路径
-/// 重复列出（否则 `devices` 会显示两次、多设备判定也会误触发）。
+/// 旧版曾加「枚举全部设备接口」(DIGCF_ALLCLASSES, GUID=NULL) 作为补充路径，但实测
+/// `SetupDiEnumDeviceInterfaces` 在该组合下返回 `ERROR_INVALID_PARAMETER(87)`，且对本设备无
+/// 额外收益（route① 已覆盖），反而每轮轮询都做一次昂贵且无效的全设备枚举、产生大量 err=87
+/// 噪音——故移除。`reboot fastboot` 后无法重连的真正根因是「发送命令后未释放旧设备(0E8D:201C)
+/// 的 WinUSB 句柄，同一 USB 口无法重枚举为 18D1:4EE0」，已在 main 层发送后 `fb.close()` 修复。
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
-    let mut seen_vidpid: std::collections::HashSet<(u16, u16)> = std::collections::HashSet::new();
 
-    // 第 1 路：ANDROID_USB_CLASS_ID
+    // 单路：ANDROID_USB_CLASS_ID（覆盖 bootloader 与 fastbootd 两种模式）
     for (path, devinst) in collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) {
         let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
         if !is_fastboot_interface(&path) {
@@ -715,41 +714,11 @@ unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
         let serial = read_serial_via_hub(vid, pid, devinst)
             .or_else(|| read_serial_walk(devinst))
             .or_else(|| read_serial_via_fastboot(&path));
-        seen_vidpid.insert((vid, pid));
         debug!(
             "设备接口: '{}' VID={:04X} PID={:04X} 序列号={:?}",
             path, vid, pid, serial
         );
         debug!("匹配 Fastboot 设备");
-        devices.push(WinUsbDeviceInfo {
-            vendor_id: vid,
-            product_id: pid,
-            serial_number: serial,
-            device_name: path,
-            devinst,
-            interface_number: 0,
-        });
-    }
-
-    // 第 2 路：全部设备接口（仅补充第 1 路未覆盖的 VID/PID）
-    for (path, devinst) in collect_interface_paths(None) {
-        let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
-        if seen_vidpid.contains(&(vid, pid)) {
-            continue;
-        }
-        if !is_fastboot_interface(&path) {
-            debug!("接口 '{}' 不是 Fastboot 接口（可能是 ADB 等），跳过", path);
-            continue;
-        }
-        let serial = read_serial_via_hub(vid, pid, devinst)
-            .or_else(|| read_serial_walk(devinst))
-            .or_else(|| read_serial_via_fastboot(&path));
-        seen_vidpid.insert((vid, pid));
-        debug!(
-            "设备接口: '{}' VID={:04X} PID={:04X} 序列号={:?}",
-            path, vid, pid, serial
-        );
-        debug!("匹配 Fastboot 设备（全接口枚举补充）");
         devices.push(WinUsbDeviceInfo {
             vendor_id: vid,
             product_id: pid,

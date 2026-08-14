@@ -268,12 +268,17 @@ fn dispatch(
         // "reboot-recovery" 而非 "reboot:recovery"，与 reboot recovery 不一致）。
         "reboot-bootloader" => {
             send_no_resp(fb, &reboot_cmd("bootloader"), start_total)?;
+            // 释放旧设备 USB 句柄：原生 fastboot 发完 reboot 会立即关闭 transport，
+            // 设备据此干净地完成模式切换并重枚举（如 fastbootd 下 PID 由 0E8D:201C 变 18D1:4EE0）。
+            // 若保持句柄打开，同一物理 USB 口被旧接口占用，设备无法重枚举成新 PID，导致重连失败。
+            fb.close();
             wait_for_fastboot_return(serial, "bootloader");
         }
         "reboot-recovery" => send_no_resp(fb, &reboot_cmd("recovery"), start_total)?,
         "reboot-fastboot" => {
             hint_reboot_to_fastboot(fb);
             send_no_resp(fb, &reboot_cmd("fastboot"), start_total)?;
+            fb.close(); // 同上：释放 0E8D:201C 句柄，否则无法重枚举为 18D1:4EE0
             wait_for_fastboot_return(serial, "fastboot");
         }
         "continue" => send_no_resp(fb, "continue", start_total)?,
