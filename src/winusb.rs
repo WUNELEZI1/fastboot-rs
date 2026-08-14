@@ -27,7 +27,8 @@ use windows_sys::Win32::Devices::Usb::{
     USB_INTERFACE_DESCRIPTOR_TYPE, USB_ENDPOINT_DESCRIPTOR_TYPE, USB_NODE_CONNECTION_INFORMATION_EX,
     USB_STRING_DESCRIPTOR, USB_STRING_DESCRIPTOR_TYPE, WINUSB_INTERFACE_HANDLE,
     WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetAssociatedInterface, WinUsb_Initialize,
-    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_WritePipe,
+    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy,
+    WinUsb_WritePipe,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DEVPROPKEY, FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
@@ -76,6 +77,14 @@ const ANDROID_USB_CLASS_ID: GUID = GUID {
 const ENDPOINT_TRANSFER_TYPE_BULK: u8 = 0x02;
 /// USB_CONNECTION_STATUS::DeviceConnected
 const USB_CONNECTION_STATUS_CONNECTED: u32 = 1;
+
+/// IN（读）管道传输超时（毫秒）。用于离线命令（reboot/continue/powerdown）后设备直接断开、
+/// 不回 OKAY 时，避免 `read_raw` 的阻塞 `ReadFile`/`WinUsb_ReadPipe` 无限挂起（典型：fastbootd
+/// 用户态守护进程收到 `reboot` 后直接重启、不回包，导致进程卡在读取直到手动 Ctrl+C）。
+/// 合法响应都是毫秒级到达，2s 超时不会影响正常协议交互。
+const READ_TIMEOUT_MS: u32 = 2000;
+/// WINUSB 管道策略：传输超时（windows-sys 可能未导出该常量，按 usbioctl.h 取值 0x03）。
+const PIPE_TRANSFER_TIMEOUT: u32 = 0x03;
 
 /// DEVPKEY_Device_SerialNumber —— Windows 设备序列号（注册表属性，字符串类型）。
 /// 注意：它**不是** CM_DRP_* 注册表属性。CM_DRP_SERIAL=0x0F 实际对应
@@ -630,6 +639,30 @@ unsafe fn open_pipe(device_name: &str, endpoint_index: u8) -> Result<HANDLE> {
 
 // ==================== 枚举 ====================
 
+/// 当 USB 描述符序列号为空时（典型场景：userspace fastbootd 模式下
+/// `VID=18D1 PID=4EE0` 的 USB gadget 描述符不含 serial 字符串），回退到
+/// 协议层 `getvar serialno` 读取序列号。
+///
+/// 该值由设备固件/系统提供，与 `getvar all` 中的 `serialno` 一致，能正确
+/// 覆盖 fastbootd 模式，使 `devices` 也能显示序列号（且让 `-s` 按序列号筛选在
+/// fastbootd 下同样可用）。
+///
+/// 代价：需打开一次 WinUSB 连接并发送一条只读查询。仅当 hub/walk 描述符读取均
+/// 失败时触发，且对正常连接的设备是安全的（只读，不会扰动设备状态）。
+unsafe fn read_serial_via_fastboot(path: &str) -> Option<String> {
+    let (mut client, _) = open_winusb_path(path)?;
+    let result = client
+        .get_var("serialno")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // 仅关闭底层文件句柄释放 USB 接口；残留 WinUSB 句柄由进程退出时 OS 回收
+    // （对齐 send_no_resp 的 close() 策略，避免 surprise-removed 过渡态下
+    // WinUsb_Free 可能触发的崩溃/阻塞）。
+    client.close();
+    result
+}
+
 /// 通过 SetupAPI 枚举所有 Fastboot 设备接口（ANDROID_USB_CLASS_ID）
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
@@ -705,7 +738,8 @@ unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
 
         let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
         let serial = read_serial_via_hub(vid, pid, devinfo_data.DevInst)
-            .or_else(|| read_serial_walk(devinfo_data.DevInst));
+            .or_else(|| read_serial_walk(devinfo_data.DevInst))
+            .or_else(|| read_serial_via_fastboot(&path));
         iface_count += 1;
 
         debug!(
@@ -909,8 +943,12 @@ impl WinUsbFastbootClient {
     pub fn close(&mut self) {
         unsafe {
             match &self.transport {
-                Transport::WinUsb { interface, handle, .. } => {
-                    WinUsb_Free(*handle);
+                Transport::WinUsb { interface, .. } => {
+                    // 注意：此处【不】调用 WinUsb_Free(*handle)。
+                    // 设备刚收到 reboot/continue/powerdown 等离线命令后通常处于 "surprise-removed"
+                    // 过渡态，此时对仍在过渡中的 WinUSB 句柄调用 WinUsb_Free 会阻塞甚至触发
+                    // ACCESS_VIOLATION（0xc0000005），并拖住整个进程。只需关闭底层文件句柄即可
+                    // 释放 USB 接口、让设备干净地重新枚举；残留的 WinUSB 句柄由进程退出时 OS 回收。
                     if *interface != INVALID_HANDLE_VALUE {
                         CloseHandle(*interface);
                     }
@@ -1386,6 +1424,18 @@ unsafe fn make_winusb_client(
     }
 }
 
+/// 为 WinUSB 读管道设置传输超时，避免离线命令后设备不回包时读取无限阻塞。
+unsafe fn set_winusb_read_timeout(handle: WINUSB_INTERFACE_HANDLE, read_pipe: u8) {
+    let t = READ_TIMEOUT_MS;
+    WinUsb_SetPipePolicy(
+        handle,
+        read_pipe,
+        PIPE_TRANSFER_TIMEOUT,
+        std::mem::size_of::<u32>() as u32,
+        &t as *const u32 as *const std::ffi::c_void,
+    );
+}
+
 /// 以 WinUSB 方式打开一个设备接口路径，返回 `(客户端, 是否 fastboot 标准接口)`。
 ///
 /// 打开策略严格对齐 libusb 的 Windows WinUSB 后端（windows_winusb.c）：
@@ -1454,6 +1504,8 @@ unsafe fn open_winusb_path(path: &str) -> Option<(WinUsbFastbootClient, bool)> {
             "WinUSB 接口0 连接成功 (r=0x{:02X} w=0x{:02X}, fastboot接口={})",
             read_pipe, write_pipe, canonical
         );
+        // 为读管道设置传输超时，防止离线命令后设备不回包时 read_raw 一直阻塞。
+        set_winusb_read_timeout(winusb_handle, read_pipe);
         return Some((make_winusb_client(h, winusb_handle, read_pipe, write_pipe), canonical));
     }
 
@@ -1468,6 +1520,7 @@ unsafe fn open_winusb_path(path: &str) -> Option<(WinUsbFastbootClient, bool)> {
                     "WinUSB 关联接口{} 连接成功 (r=0x{:02X} w=0x{:02X}, fastboot接口={})",
                     iface, read_pipe, write_pipe, canonical
                 );
+                set_winusb_read_timeout(assoc, read_pipe);
                 return Some((make_winusb_client(h, assoc, read_pipe, write_pipe), canonical));
             }
             WinUsb_Free(assoc);
