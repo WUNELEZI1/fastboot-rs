@@ -43,7 +43,7 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
 
     // 计算 inode table 占用的块数
     let inode_table_blocks =
-        (inodes_per_group as u64 * INODE_SIZE as u64 + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        (inodes_per_group as u64 * INODE_SIZE as u64).div_ceil(BLOCK_SIZE);
 
     // 数据块起始位置
     let data_block_start = 1 + 1 + 1 + inode_table_blocks as u32; // block bitmap + inode bitmap + inode table
@@ -201,7 +201,7 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     write_u16_le(gdt, 0x1E, 0);
 
     // ==================== Block Bitmap (Block 1) ====================
-    let block_bitmap_start = (1 * BLOCK_SIZE) as usize;
+    let block_bitmap_start = BLOCK_SIZE as usize;
     // 标记前 used_blocks 个块为已用 (1)
     for i in 0..used_blocks as usize {
         let byte_idx = block_bitmap_start + i / 8;
@@ -361,7 +361,7 @@ mod tests {
 
         // 验证根目录 inode
         let inode_table_start = 3 * 4096;
-        let root_inode_off = inode_table_start + (2 - 1) * 256;
+        let root_inode_off = inode_table_start + 256;
         let i_mode = u16::from_le_bytes([
             image[root_inode_off],
             image[root_inode_off + 1],

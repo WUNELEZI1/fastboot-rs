@@ -642,5 +642,5 @@ fn try_connect_once(serial: &Option<String>) -> Result<FastbootClient> {
         devices.into_iter().next().unwrap()
     };
 
-    Ok(FastbootClient::connect(&info)?)
+    FastbootClient::connect(&info)
 }

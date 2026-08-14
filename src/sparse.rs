@@ -69,7 +69,7 @@ impl<'a> SparseImage<'a> {
             return Err(SparseError::BadHeader);
         }
         let blk_size = rd_u32(data, 12);
-        if blk_size == 0 || blk_size % 4 != 0 {
+        if blk_size == 0 || !blk_size.is_multiple_of(4) {
             return Err(SparseError::BadBlockSize(blk_size));
         }
         let total_chunks = rd_u32(data, 20) as usize;

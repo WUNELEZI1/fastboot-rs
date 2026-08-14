@@ -5,9 +5,11 @@
 //!   - androidusb.sys 设备（如本机 Google fastboot）：用 CreateFile 打开接口与批量
 //!     管道，ReadFile/WriteFile 收发；端点地址通过父 hub 的描述符查询得到。
 //!   - WinUSB 设备：用系统自带的 winusb.dll 的 WinUsb_* API（零额外文件）。
+//!
 //! 这样发布时只需一个 fastboot-rs.exe，无需附带任何 DLL。
 
 #![allow(non_snake_case, non_upper_case_globals, dead_code, unsafe_op_in_unsafe_fn)]
+#![allow(clippy::upper_case_acronyms, clippy::collapsible_if)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -200,9 +202,9 @@ unsafe fn read_interface_path(detail: *const SP_DEVICE_INTERFACE_DETAIL_DATA_W) 
     String::from_utf16_lossy(&w[..len])
 }
 
-/// 注：早期实现曾在此手搓 `&MI_xx` 复合子接口路径，但复合设备的子接口实例后缀与父接口
-/// 不同，手搓路径会得到 ERROR_FILE_NOT_FOUND(2)。正确做法是 `try_connect_winusb_all` 枚举
-/// 全部设备接口、由系统给出真实子接口路径，故 `derive_composite_paths` 已移除。
+// 注：早期实现曾在此手搓 `&MI_xx` 复合子接口路径，但复合设备的子接口实例后缀与父接口
+// 不同，手搓路径会得到 ERROR_FILE_NOT_FOUND(2)。正确做法是 `try_connect_winusb_all` 枚举
+// 全部设备接口、由系统给出真实子接口路径，故 `derive_composite_paths` 已移除。
 
 /// 打开父 hub 设备（用于查询端点描述符）
 unsafe fn open_parent_hub(parent_devinst: DEVINST) -> Option<HANDLE> {
@@ -894,7 +896,7 @@ impl WinUsbFastbootClient {
         }
     }
 
-    /// 响应循环: 处理 INFO/TEXT 跳过, OKAY/FAIL 终结
+    // 响应循环: 处理 INFO/TEXT 跳过, OKAY/FAIL 终结
     // ==================== 公共 API ====================
 
     /// 发送一条 Fastboot 命令并收集全部响应行（INFO/TEXT/Okay/Fail/Data）。

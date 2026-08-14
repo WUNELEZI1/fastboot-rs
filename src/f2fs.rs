@@ -4,6 +4,8 @@
 //! 包含有效的 superblock、checkpoint、NAT、SIT、SSA、根 inode 和根目录。
 //! 支持 4096 字节块大小，2MB segment 大小。
 
+#![allow(clippy::too_many_arguments)]
+
 /// f2fs 魔数
 const F2FS_MAGIC: u32 = 0xF2F52010;
 
@@ -406,9 +408,8 @@ fn write_superblock(
     image[sb + SB_UUID..sb + SB_UUID + 16].copy_from_slice(&uuid);
 
     // 卷标
-    let label_len = VOLUME_LABEL.len().min(16);
-    for i in 0..label_len {
-        write_u16_le(image, sb + SB_VOLUME_NAME + i * 2, VOLUME_LABEL[i] as u16);
+    for (i, &b) in VOLUME_LABEL.iter().take(16).enumerate() {
+        write_u16_le(image, sb + SB_VOLUME_NAME + i * 2, b as u16);
     }
 
     // 扩展名
