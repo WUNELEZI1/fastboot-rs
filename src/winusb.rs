@@ -16,11 +16,11 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::Usb::{
-    GUID_DEVINTERFACE_USB_DEVICE, GUID_DEVINTERFACE_USB_HUB,
+    GUID_DEVINTERFACE_USB_HUB,
     IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION,
     IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,     USB_CONFIGURATION_DESCRIPTOR_TYPE,
     USB_DESCRIPTOR_REQUEST, USB_DESCRIPTOR_REQUEST_0, USB_INTERFACE_DESCRIPTOR,
@@ -34,7 +34,8 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, TRUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_OVERLAPPED, ReadFile, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -190,44 +191,9 @@ unsafe fn read_interface_path(detail: *const SP_DEVICE_INTERFACE_DETAIL_DATA_W) 
     String::from_utf16_lossy(&w[..len])
 }
 
-/// 派生复合 USB 设备（Composite USB）的子接口路径：在「设备 ID」段中插入 `&MI_xx`。
-///
-/// 例如父接口路径：
-///   `\\?\USB#VID_0E8D&PID_201C#5&2a3b...&0&1#{a5dcbf10-...}`
-/// 派生出的子接口路径（0..=15）：
-///   `\\?\USB#VID_0E8D&PID_201C&MI_00#5&2a3b...&0&1#{a5dcbf10-...}`
-///   `\\?\USB#VID_0E8D&PID_201C&MI_01#...`
-///   ...
-///
-/// 这是联发科等复合 USB 设备的核心坑：其 ANDROID_USB_CLASS_ID / GUID_DEVINTERFACE_USB_DEVICE
-/// 父接口背后是 usbccgp（Windows 通用父驱动），`WinUsb_Initialize` 会返回错误码 6（不是 WinUSB
-/// 设备）；真正的 WinUSB 接口是某个 `&MI_xx` 子接口，必须用子接口路径打开（libusb 即如此）。
-/// 原样保留父路径末尾的接口类 GUID，因此该函数对 ANDROID_USB_CLASS_ID 与
-/// GUID_DEVINTERFACE_USB_DEVICE 两类父路径都适用。
-fn derive_composite_paths(path: &str) -> Vec<String> {
-    let parts: Vec<&str> = path.split('#').collect();
-    // 期望形态: ["\\\\?\\USB", "VID_xxxx&PID_xxxx", "instance", "{guid}"]
-    if parts.len() < 4 {
-        return Vec::new();
-    }
-    let prefix = parts[0]; // \\?\USB
-    let device_id = parts[1]; // VID_xxxx&PID_xxxx
-    let rest = &parts[2..]; // ["instance", "{guid}"]
-    let mut out = Vec::with_capacity(16);
-    for mi in 0u8..=15 {
-        let new_dev_id = format!("{}&MI_{:02}", device_id, mi);
-        let mut np = String::with_capacity(path.len() + 8);
-        np.push_str(prefix);
-        np.push('#');
-        np.push_str(&new_dev_id);
-        for r in rest {
-            np.push('#');
-            np.push_str(r);
-        }
-        out.push(np);
-    }
-    out
-}
+/// 注：早期实现曾在此手搓 `&MI_xx` 复合子接口路径，但复合设备的子接口实例后缀与父接口
+/// 不同，手搓路径会得到 ERROR_FILE_NOT_FOUND(2)。正确做法是 `try_connect_winusb_all` 枚举
+/// 全部设备接口、由系统给出真实子接口路径，故 `derive_composite_paths` 已移除。
 
 /// 打开父 hub 设备（用于查询端点描述符）
 unsafe fn open_parent_hub(parent_devinst: DEVINST) -> Option<HANDLE> {
@@ -1272,14 +1238,16 @@ unsafe fn query_pipes(handle: WINUSB_INTERFACE_HANDLE, iface: u8) -> Option<(u8,
 unsafe fn open_winusb_path(path: &str) -> Option<WinUsbFastbootClient> {
     let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
-    // 第 1 步：打开设备句柄，GENERIC_READ|GENERIC_WRITE，失败则回退 GENERIC_WRITE
+    // 第 1 步：打开设备句柄。必须带 FILE_FLAG_OVERLAPPED —— WinUsb_Initialize 要求句柄以
+    // 重叠 I/O 方式打开，否则会返回错误码 6（非 WinUSB 设备）。访问用 GENERIC_READ|WRITE，
+    // 失败则回退 GENERIC_WRITE（部分接口拒绝读访问）。
     let mut h = CreateFileW(
         pw.as_ptr(),
         GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_OVERLAPPED,
         std::ptr::null_mut(),
     );
     if h == INVALID_HANDLE_VALUE {
@@ -1291,7 +1259,7 @@ unsafe fn open_winusb_path(path: &str) -> Option<WinUsbFastbootClient> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_OVERLAPPED,
             std::ptr::null_mut(),
         );
     }
@@ -1362,32 +1330,36 @@ unsafe fn open_winusb_path(path: &str) -> Option<WinUsbFastbootClient> {
     None
 }
 
-/// 通过 WinUSB 设备接口 (GUID_DEVINTERFACE_USB_DEVICE) 连接设备。
-/// 用于底层驱动为 winusb.sys 的设备（如联发科 k69v1_64_k419）：其 ANDROID_USB_CLASS_ID
-/// 接口不可打开（错误码 5），但 WinUSB 设备接口可正常通信（原生 fastboot 即走此路径）。
-/// 枚举全部匹配 VID/PID 的接口，逐个尝试 WinUSB 打开；同时为每个匹配路径派生
-/// 复合子接口 `&MI_xx` 路径并逐一尝试（复合设备的真实 WinUSB 接口是某个子接口）。
-unsafe fn try_connect_winusb_devinterface(vid: u16, pid: u16) -> Option<WinUsbFastbootClient> {
+/// 通过「枚举全部设备接口」连接设备（libusb 在 Windows 上处理复合 USB 设备的做法）。
+///
+/// 关键：复合 USB 设备（如联发科 k69v1_64_k419）每个子接口（MI_xx）各自注册**独立的设备
+/// 接口**，且位于父 usbccgp 之外的接口类 GUID 下。若只枚举某个具体 GUID（ANDROID_USB_CLASS_ID
+/// / GUID_DEVINTERFACE_USB_DEVICE），系统只会返回父路径，对其 `WinUsb_Initialize` 必返回错误码 6
+/// （父背后是 usbccgp，不是 WinUSB）。只有枚举**全部**设备接口类（GUID 传 NULL）、再按 VID/PID
+/// 过滤，才能拿到系统给出的真实子接口路径，对该路径 `WinUsb_Initialize` 才会成功。
+///
+/// `skip`：已在前面步骤尝试过、必失败的父路径，跳过以避免重复尝试与噪音。
+unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Option<WinUsbFastbootClient> {
     let dev_info = SetupDiGetClassDevsW(
-        &GUID_DEVINTERFACE_USB_DEVICE as *const GUID,
+        std::ptr::null(),
         std::ptr::null(),
         std::ptr::null_mut(),
-        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        DIGCF_ALLCLASSES | DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
     );
     if dev_info == -1 {
         return None;
     }
 
-    // 第 1 遍：收集所有 VID 匹配（PID 可选）的接口路径
     let mut index = 0u32;
-    let mut candidates: Vec<String> = Vec::new();
-    loop {
+    let mut result: Option<WinUsbFastbootClient> = None;
+    while result.is_none() {
         let mut iface_data: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
         iface_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+        // GUID 传 NULL：枚举全部接口类（含复合设备的子接口 MI_xx）
         if SetupDiEnumDeviceInterfaces(
             dev_info,
             std::ptr::null(),
-            &GUID_DEVINTERFACE_USB_DEVICE as *const GUID,
+            std::ptr::null(),
             index,
             &mut iface_data,
         ) == FALSE
@@ -1411,50 +1383,42 @@ unsafe fn try_connect_winusb_devinterface(vid: u16, pid: u16) -> Option<WinUsbFa
         let mut detail_buf = vec![0u8; req as usize];
         let detail = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
         (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-        let mut devinfo_data: SP_DEVINFO_DATA = std::mem::zeroed();
-        devinfo_data.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
         if SetupDiGetDeviceInterfaceDetailW(
             dev_info,
             &iface_data,
             detail,
             req,
             std::ptr::null_mut(),
-            &mut devinfo_data,
+            std::ptr::null_mut(),
         ) == FALSE
         {
             continue;
         }
         let path = read_interface_path(detail);
+        if let Some(skip_path) = skip {
+            if path.eq_ignore_ascii_case(skip_path) {
+                continue;
+            }
+        }
         let (dvid, dpid) = parse_vid_pid(&path).unwrap_or((0, 0));
-        // VID 必须匹配；PID 可选（复合子接口或某些路径不含 PID 时按 VID 匹配即可）
-        if dvid == vid && (pid == 0 || dpid == 0 || dpid == pid) {
-            debug!("WinUSB 设备接口匹配: {}", path);
-            candidates.push(path);
+        // VID 必须匹配；PID 可选（某些路径不含 PID 时按 VID 匹配即可）
+        if dvid != vid || (pid != 0 && dpid != 0 && dpid != pid) {
+            continue;
+        }
+        debug!("[枚举] 匹配 VID/PID 的接口路径: {}", path);
+        if let Some(client) = open_winusb_path(&path) {
+            result = Some(client);
         }
     }
     SetupDiDestroyDeviceInfoList(dev_info);
-
-    // 第 2 遍：原路径尝试 + 复合子接口 MI_xx 尝试
-    for path in &candidates {
-        if let Some(client) = open_winusb_path(path) {
-            return Some(client);
-        }
-        for cp in derive_composite_paths(path) {
-            debug!("  尝试复合子接口路径: {}", cp);
-            if let Some(client) = open_winusb_path(&cp) {
-                return Some(client);
-            }
-        }
-    }
-    None
+    result
 }
 
 /// 打开设备接口的连接回退链：
-///   1. ANDROID_USB_CLASS_ID 裸接口（Google 等可直接 WinUsb_Initialize 的设备）
-///   2. ANDROID_USB_CLASS_ID 的复合子接口 `&MI_xx`（联发科等复合设备，父接口是 usbccgp，
-///      真正的 WinUSB 接口是某个 MI_xx 子接口；必须用子接口路径才能 WinUsb_Initialize 成功）
-///   3. GUID_DEVINTERFACE_USB_DEVICE WinUSB 设备接口（含其 MI_xx 子接口）
-///   4. androidusb.sys 复合管道路径 <接口>\PIPE_<NN>（最后回退）
+///   1. ANDROID_USB_CLASS_ID 裸接口（Google 等单接口设备直接用此路径 WinUsb_Initialize 成功）
+///   2. 枚举「全部设备接口」（复合设备子接口在此被系统枚举为独立路径；联发科 k69v1_64_k419
+///      等复合 USB 设备的真实 WinUSB 接口是某个 MI_xx 子接口，必须走这一步才能拿到正确路径）
+///   3. androidusb.sys 复合管道路径 <接口>\PIPE_<NN>（最后回退）
 unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient> {
     // 第 1 步：尝试 ANDROID_USB_CLASS_ID 裸接口
     debug!("尝试 ANDROID_USB_CLASS_ID 裸接口: {}", info.device_name);
@@ -1462,28 +1426,20 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
         return Ok(client);
     }
 
-    // 第 2 步：ANDROID_USB_CLASS_ID 的复合子接口 MI_xx
+    // 第 2 步：枚举全部设备接口，按 VID/PID 过滤后逐个 WinUsb_Initialize。
+    // 复合设备（联发科等）的父接口背后是 usbccgp（非 WinUSB），真正的 WinUSB 接口是某个
+    // MI_xx 子接口；系统只在此枚举中给出子接口的真实路径（手搓 &MI_xx 会得到错误码 2）。
     debug!(
-        "ANDROID_USB_CLASS_ID 裸接口不可用（非 WinUSB），尝试其复合子接口 MI_xx (VID={:04X} PID={:04X})",
+        "ANDROID 裸接口不可用（非 WinUSB），枚举全部设备接口寻找 WinUSB 子接口 (VID={:04X} PID={:04X})",
         info.vendor_id, info.product_id
     );
-    for cp in derive_composite_paths(&info.device_name) {
-        debug!("  尝试复合子接口路径: {}", cp);
-        if let Some(client) = open_winusb_path(&cp) {
-            return Ok(client);
-        }
-    }
-
-    // 第 3 步：GUID_DEVINTERFACE_USB_DEVICE WinUSB 设备接口（含 MI_xx 子接口）
-    debug!(
-        "回退 GUID_DEVINTERFACE_USB_DEVICE (VID={:04X} PID={:04X})",
-        info.vendor_id, info.product_id
-    );
-    if let Some(client) = try_connect_winusb_devinterface(info.vendor_id, info.product_id) {
+    if let Some(client) =
+        try_connect_winusb_all(info.vendor_id, info.product_id, Some(&info.device_name))
+    {
         return Ok(client);
     }
 
-    // 第 4 步：androidusb.sys 复合管道路径（最后回退）
+    // 第 3 步：androidusb.sys 复合管道路径（最后回退）
     debug!("尝试 androidusb.sys 复合管道路径");
     let (out_index, in_index) = discover_endpoints(info.vendor_id, info.product_id, info.devinst)?;
     let read_pipe = open_pipe(&info.device_name, in_index)?;
