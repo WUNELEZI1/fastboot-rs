@@ -368,12 +368,15 @@ fn run_command(
 }
 
 /// 发送会让设备离线的命令（reboot/continue/powerdown），不等待响应，
-/// 直接输出 OKAY + Finished。
+/// 直接输出 OKAY + Finished。发送后立即主动断开 USB 连接，让设备干净地完成
+/// 模式切换 / 重新枚举（对齐原生 fastboot：reboot 后会关闭 USB transport，
+/// 否则设备无法进入 fastbootd 而回退到普通启动）。
 fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) -> Result<()> {
     let start_cmd = Instant::now();
     fb.send_only(dev_cmd)?;
     println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
     println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+    fb.close();
     Ok(())
 }
 

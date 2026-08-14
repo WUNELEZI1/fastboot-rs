@@ -901,6 +901,45 @@ impl WinUsbFastbootClient {
         Ok(())
     }
 
+    /// 主动关闭 USB 连接，释放 WinUSB / 文件句柄，让设备能干净地重新枚举。
+    ///
+    /// 用途：reboot/continue/powerdown 等离线命令发送后，原生 fastboot 会立即关闭 USB transport，
+    /// 设备据此干净地完成模式切换（如 bootloader → fastbootd）并重新枚举。若保持句柄打开，
+    /// 本工具会一直占用该 USB 接口，导致设备无法进入 fastbootd 而回退到普通启动（进系统）。
+    pub fn close(&mut self) {
+        unsafe {
+            match &self.transport {
+                Transport::WinUsb { interface, handle, .. } => {
+                    WinUsb_Free(*handle);
+                    if *interface != INVALID_HANDLE_VALUE {
+                        CloseHandle(*interface);
+                    }
+                }
+                Transport::Composite {
+                    interface,
+                    read_pipe,
+                    write_pipe,
+                } => {
+                    if *read_pipe != INVALID_HANDLE_VALUE {
+                        CloseHandle(*read_pipe);
+                    }
+                    if *write_pipe != INVALID_HANDLE_VALUE {
+                        CloseHandle(*write_pipe);
+                    }
+                    if *interface != INVALID_HANDLE_VALUE {
+                        CloseHandle(*interface);
+                    }
+                }
+            }
+            // 置为已关闭态（Composite 哨兵，所有句柄均为无效值），Drop 再次执行时不重复关闭
+            self.transport = Transport::Composite {
+                interface: INVALID_HANDLE_VALUE,
+                read_pipe: INVALID_HANDLE_VALUE,
+                write_pipe: INVALID_HANDLE_VALUE,
+            };
+        }
+    }
+
     /// 获取单个变量（内部使用，如 format 前查询分区大小/类型）。
     /// 优先返回 OKAY 数据，其次返回 INFO 文本。
     pub fn get_var(&mut self, name: &str) -> Result<String> {
