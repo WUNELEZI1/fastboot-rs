@@ -263,14 +263,17 @@ fn dispatch(
                 wait_for_fastboot_return(serial, mode);
             }
         }
+        // 带连字符的 reboot-* 是 reboot <mode> 的等价别名，统一经 reboot_cmd 生成，
+        // 保证两种写法发送到设备的字节完全一致（之前 reboot-recovery 误发成
+        // "reboot-recovery" 而非 "reboot:recovery"，与 reboot recovery 不一致）。
         "reboot-bootloader" => {
-            send_no_resp(fb, "reboot-bootloader", start_total)?;
+            send_no_resp(fb, &reboot_cmd("bootloader"), start_total)?;
             wait_for_fastboot_return(serial, "bootloader");
         }
-        "reboot-recovery" => send_no_resp(fb, "reboot-recovery", start_total)?,
+        "reboot-recovery" => send_no_resp(fb, &reboot_cmd("recovery"), start_total)?,
         "reboot-fastboot" => {
             hint_reboot_to_fastboot(fb);
-            send_no_resp(fb, "reboot:fastboot", start_total)?;
+            send_no_resp(fb, &reboot_cmd("fastboot"), start_total)?;
             wait_for_fastboot_return(serial, "fastboot");
         }
         "continue" => send_no_resp(fb, "continue", start_total)?,
