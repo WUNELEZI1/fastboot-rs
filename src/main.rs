@@ -248,17 +248,17 @@ fn dispatch(
             // 重启到 bootloader / fastboot / fastbootd 后，设备会重新以 fastboot 模式枚举，
             // 等待其重新出现（与原生 fastboot 的 "< waiting for any device >" 一致）。
             if matches!(mode, "bootloader" | "fastboot" | "fastbootd") {
-                wait_for_fastboot_return(serial);
+                wait_for_fastboot_return(serial, mode);
             }
         }
         "reboot-bootloader" => {
             send_no_resp(fb, "reboot-bootloader", start_total)?;
-            wait_for_fastboot_return(serial);
+            wait_for_fastboot_return(serial, "bootloader");
         }
         "reboot-recovery" => send_no_resp(fb, "reboot-recovery", start_total)?,
         "reboot-fastboot" => {
             send_no_resp(fb, "reboot:fastboot", start_total)?;
-            wait_for_fastboot_return(serial);
+            wait_for_fastboot_return(serial, "fastboot");
         }
         "continue" => send_no_resp(fb, "continue", start_total)?,
         "powerdown" => send_no_resp(fb, "powerdown", start_total)?,
@@ -385,7 +385,7 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
 ///
 /// 策略：先等到设备"消失"（确认开始重启），再等到它"重新出现"为 fastboot。
 /// 兼容个别重启后 USB 不主动断开的设备——若已等待超过 8 秒仍可见，也视为就绪。
-fn wait_for_fastboot_return(serial: &Option<String>) {
+fn wait_for_fastboot_return(serial: &Option<String>, target: &str) {
     const TIMEOUT_SECS: u64 = 20;
     eprintln!("< waiting for any device >");
     let start = Instant::now();
@@ -410,7 +410,18 @@ fn wait_for_fastboot_return(serial: &Option<String>) {
         }
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
-    eprintln!("（超时：设备未以 Fastboot 模式重新出现，可能已进系统或仍在启动）");
+    eprintln!("（超时：设备未以 Fastboot 模式重新出现）");
+    if matches!(target, "fastboot" | "fastbootd") {
+        // 部分设备的 bootloader（尤其联发科 LK）不支持从 bootloader 直接用 'reboot:fastboot'
+        // 进入 userspace fastbootd，会退回普通重启进系统。这是设备固件行为，与原生 fastboot 一致
+        // （原生 fastboot 在该设备上发送同样的 'reboot:fastboot' 也会退回系统）。
+        eprintln!("提示: 该设备的 bootloader 可能不支持用 'reboot:fastboot' 直接进入 fastbootd，");
+        eprintln!("      已退回普通重启（设备现处于 Android 系统，故 'devices' 找不到 Fastboot 设备）。");
+        eprintln!("      如需进入 fastbootd，请在该设备的 Android 系统内执行 `adb reboot fastboot`，");
+        eprintln!("      或改用 `reboot-bootloader` 回到 bootloader 模式。");
+    } else {
+        eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
+    }
 }
 
 /// 刷写分区：下载镜像 -> 刷写到分区，输出 OKAY + Finished。
