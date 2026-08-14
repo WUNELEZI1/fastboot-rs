@@ -695,6 +695,14 @@ unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
         }
 
         let path = read_interface_path(detail);
+
+        // 过滤：ANDROID_USB_CLASS_ID 同时覆盖 ADB 接口（二者共享同一 USB 端口与 class GUID）。
+        // 仅当该接口确为 fastboot 标准接口（FF/42/03）时才列入，避免 ADB 模式下误列设备。
+        if !is_fastboot_interface(&path) {
+            debug!("接口 '{}' 不是 Fastboot 接口（可能是 ADB 等），跳过", path);
+            continue;
+        }
+
         let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
         let serial = read_serial_via_hub(vid, pid, devinfo_data.DevInst)
             .or_else(|| read_serial_walk(devinfo_data.DevInst));
@@ -968,6 +976,12 @@ impl WinUsbFastbootClient {
             }
             "raw" => {
                 debug!("文件系统: raw (分区: '{}'), 直接擦除", partition);
+                self.erase(partition)?;
+                debug!("分区 '{}' 已擦除", partition);
+            }
+            s if s.contains("raw") => {
+                // "raw data" 等：分区无文件系统，按 raw 处理即直接擦除
+                debug!("文件系统: {} (分区: '{}'), 按 raw 处理直接擦除", fstype, partition);
                 self.erase(partition)?;
                 debug!("分区 '{}' 已擦除", partition);
             }
@@ -1247,6 +1261,73 @@ unsafe fn iface_is_fastboot(handle: WINUSB_INTERFACE_HANDLE, iface: u8) -> bool 
         && if_desc.bInterfaceProtocol == 0x03
 }
 
+/// 判断某个设备接口路径是否对应真正的 Fastboot 接口（FF/42/03）。
+///
+/// 用途：`ANDROID_USB_CLASS_ID` 同时覆盖 ADB 接口（二者共享同一 USB 端口与 class GUID），
+/// `devices` 枚举时若不区分就会把「ADB 模式下的设备」也列为 fastboot。`is_fastboot_interface`
+/// 打开该接口、初始化 WinUSB、在接口 0 及关联接口中校验描述符 class/subclass/protocol，
+/// 校验后关闭句柄释放资源（不会长期占用设备，故不影响后续的 `connect`）。
+///
+/// 注意：仅当能确认是标准 fastboot 接口时才返回 true；任何打开/初始化失败（如驱动未就绪、
+/// 接口被占用、或背后是 ADB 等非 fastboot 接口）都返回 false，从而被枚举过滤掉。
+unsafe fn is_fastboot_interface(path: &str) -> bool {
+    let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // 设备刚进入 Fastboot / 刚插拔时 WinUSB 驱动可能尚未绑定，CreateFile 会短暂返回
+    // ACCESS_DENIED(5)。重试若干次平滑瞬态，避免把"驱动未就绪"误判为非 fastboot。
+    let mut h = INVALID_HANDLE_VALUE;
+    let mut last_err = 0u32;
+    for _ in 0..4 {
+        h = CreateFileW(
+            pw.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        );
+        if h != INVALID_HANDLE_VALUE {
+            break;
+        }
+        last_err = GetLastError();
+        if last_err != 5 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    if h == INVALID_HANDLE_VALUE {
+        debug!("is_fastboot_interface: CreateFile 失败 (错误码 {})", last_err);
+        return false;
+    }
+
+    let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
+    if WinUsb_Initialize(h, &mut winusb_handle) != TRUE {
+        // 非 WinUSB 驱动（如 usbccgp 父接口、ADB 驱动等）→ 不是 fastboot 接口
+        CloseHandle(h);
+        return false;
+    }
+
+    let mut is_fb = iface_is_fastboot(winusb_handle, 0);
+    if !is_fb {
+        // 复合设备：在关联接口 1..=15 中查找 fastboot 接口
+        for iface in 1u8..=15 {
+            let mut assoc: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
+            if WinUsb_GetAssociatedInterface(winusb_handle, iface, &mut assoc) == TRUE {
+                if iface_is_fastboot(assoc, 0) {
+                    is_fb = true;
+                    WinUsb_Free(assoc);
+                    break;
+                }
+                WinUsb_Free(assoc);
+            }
+        }
+    }
+
+    WinUsb_Free(winusb_handle);
+    CloseHandle(h);
+    is_fb
+}
+
 /// 构造 WinUSB 客户端（减少重复）
 unsafe fn make_winusb_client(
     interface: HANDLE,
@@ -1381,10 +1462,9 @@ unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Opti
     }
 
     let mut index = 0u32;
-    // 优先返回「标准 fastboot 接口」(FF/42/03)；若只存在非标准 WinUSB 接口，则以首个
-    // 含批量端点的 WinUSB 接口作为回退（少数 OEM 不遵循该约定）。
+    // 仅返回「标准 fastboot 接口」(FF/42/03)。严格排除 ADB 接口（同为 WinUSB 但协议为 0x01），
+    // 避免 connect 误连到 ADB / modem / diag 等非 fastboot 接口。
     let mut canonical: Option<WinUsbFastbootClient> = None;
-    let mut fallback: Option<WinUsbFastbootClient> = None;
     while canonical.is_none() {
         let mut iface_data: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
         iface_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -1439,16 +1519,12 @@ unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Opti
             continue;
         }
         debug!("[枚举] 匹配 VID/PID 的接口路径: {}", path);
-        if let Some((client, is_fastboot)) = open_winusb_path(&path) {
-            if is_fastboot {
-                canonical = Some(client);
-            } else if fallback.is_none() {
-                fallback = Some(client);
-            }
+        if let Some((client, true)) = open_winusb_path(&path) {
+            canonical = Some(client);
         }
     }
     SetupDiDestroyDeviceInfoList(dev_info);
-    canonical.or(fallback)
+    canonical
 }
 
 /// 打开设备接口的连接回退链：
@@ -1459,7 +1535,7 @@ unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Opti
 unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient> {
     // 第 1 步：尝试 ANDROID_USB_CLASS_ID 裸接口
     debug!("尝试 ANDROID_USB_CLASS_ID 裸接口: {}", info.device_name);
-    if let Some((client, _)) = open_winusb_path(&info.device_name) {
+    if let Some((client, true)) = open_winusb_path(&info.device_name) {
         return Ok(client);
     }
 
