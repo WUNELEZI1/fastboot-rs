@@ -268,11 +268,11 @@ fn dispatch(
         // 保证两种写法发送到设备的字节完全一致（之前 reboot-recovery 误发成
         // "reboot-recovery" 而非 "reboot:recovery"，与 reboot recovery 不一致）。
         "reboot-bootloader" => {
+            // send_no_resp 内部已 fb.close() 释放旧设备 USB 句柄：原生 fastboot 发完 reboot
+            // 会立即关闭 transport，设备据此干净地完成模式切换并重枚举（如 fastbootd 下 PID
+            // 由 0E8D:201C 变 18D1:4EE0）。若保持句柄打开，同一物理 USB 口被旧接口占用，
+            // 设备无法重枚举成新 PID，导致重连失败。
             send_no_resp(fb, &reboot_cmd("bootloader"), start_total)?;
-            // 释放旧设备 USB 句柄：原生 fastboot 发完 reboot 会立即关闭 transport，
-            // 设备据此干净地完成模式切换并重枚举（如 fastbootd 下 PID 由 0E8D:201C 变 18D1:4EE0）。
-            // 若保持句柄打开，同一物理 USB 口被旧接口占用，设备无法重枚举成新 PID，导致重连失败。
-            fb.close();
             wait_for_fastboot_return(serial, "bootloader", None);
         }
         "reboot-recovery" => send_no_resp(fb, &reboot_cmd("recovery"), start_total)?,
@@ -441,10 +441,15 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
 /// 重启到 bootloader / fastboot / fastbootd 后，轮询枚举等待设备重新以 Fastboot 模式出现，
 /// 与原生 fastboot 的 "< waiting for any device >" 行为一致：设备先断开（重启中）再重新枚举。
 ///
-/// `orig`：发送 reboot 前连接到的设备 (VID,PID)。用于 fastboot/fastbootd 目标判定"已就绪"——
-/// 要求出现**不同于原设备**的 fastboot 设备（重枚举后 PID 已变为 18D1:4EE0），
-/// 避免把重启前残留的 bootloader(0E8D:201C) 误判为已成功切换。bootloader 目标传 None（
-/// 设备会以相同 VID/PID 重新出现，匹配任意 fastboot 设备即可）。
+/// 就绪判定（兼容两种切换形态）：
+/// - `changed`：出现了**不同于原设备**的 fastboot 候选（如 bootloader 0E8D:201C ->
+///   fastbootd 18D1:4EE0），这是 PID 变化的强信号，立即判定就绪。
+/// - `saw_absent`：设备曾断开后再重连（兼容 PID 不变化的情况，例如已在 fastbootd 内再次
+///   `reboot fastboot` 重启，PID 仍是 18D1:4EE0）。
+/// - 兜底：已等待超过 8 秒（兼容个别重启后 USB 不主动断开的设备）。
+///
+/// `orig`：发送 reboot 前连接到的设备 (VID,PID)；bootloader 目标传 None（设备以相同
+/// VID/PID 重枚举，改用完整枚举 + serial 精确匹配，见下方分支）。
 fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<(u16, u16)>) {
     const TIMEOUT_SECS: u64 = 30;
     eprintln!("< waiting for any device >");
@@ -452,33 +457,31 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
     let deadline = start + std::time::Duration::from_secs(TIMEOUT_SECS);
     let mut saw_absent = false;
     while Instant::now() < deadline {
-        let present = if matches!(target, "fastboot" | "fastbootd") {
+        // present_any：是否有任意 fastboot 候选出现；changed：是否出现"不同于原设备"的候选。
+        let (present_any, changed) = if matches!(target, "fastboot" | "fastbootd") {
             // fastbootd 目标：轻量候选枚举（不打开设备），避免轮询滞后错过重枚举窗口。
-            // fastbootd 重枚举后 PID 变化（不再是原 bootloader 的 VID/PID），要求出现
-            // 「不同 VID/PID」的候选，避免把重启前残留的 bootloader(0E8D:201C) 误判为已就绪。
             let cands = FastbootClient::enumerate_candidates();
-            if cands.is_empty() {
-                false
-            } else {
-                match orig {
-                    Some((ov, op)) => cands.iter().any(|(v, p)| !(*v == ov && *p == op)),
-                    None => true,
-                }
-            }
+            let present_any = !cands.is_empty();
+            let changed = orig.is_some_and(|(ov, op)| {
+                cands.iter().any(|(v, p)| !(*v == ov && *p == op))
+            });
+            (present_any, changed)
         } else {
             // bootloader 目标：设备以相同 VID/PID 重枚举，用完整枚举 + serial 精确匹配
             // （轻量候选无 serial，无法区分"残留"与"重枚举后重新出现"）。
-            match FastbootClient::enumerate() {
+            let present = match FastbootClient::enumerate() {
                 Ok(devs) => match serial {
                     Some(s) => devs.iter().any(|d| d.serial_number.as_deref() == Some(s.as_str())),
                     None => !devs.is_empty(),
                 },
                 Err(_) => false,
-            }
+            };
+            (present, false)
         };
-        if present {
-            // 确认是重启后"重新"出现（此前见过断开），或已等待较久（兼容重启后 USB 不主动断开的设备）
-            if saw_absent || start.elapsed() > std::time::Duration::from_secs(8) {
+        if present_any {
+            // 出现"不同 PID 设备"(changed) 立即就绪；否则需先见过断开(排除残留 bootloader)，
+            // 或已等待较久（兼容 USB 不主动断开的设备）。
+            if changed || saw_absent || start.elapsed() > std::time::Duration::from_secs(8) {
                 eprintln!("设备已就绪");
                 return;
             }
