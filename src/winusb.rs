@@ -652,7 +652,8 @@ unsafe fn open_pipe(device_name: &str, endpoint_index: u8) -> Result<HANDLE> {
 /// 代价：需打开一次 WinUSB 连接并发送一条只读查询。仅当 hub/walk 描述符读取均
 /// 失败时触发，且对正常连接的设备是安全的（只读，不会扰动设备状态）。
 unsafe fn read_serial_via_fastboot(path: &str) -> Option<String> {
-    let (mut client, _) = open_winusb_path(path)?;
+    let (vid, pid) = parse_vid_pid(path).unwrap_or((0, 0));
+    let (mut client, _) = open_winusb_path(path, vid, pid)?;
     let result = client
         .get_var("serialno")
         .ok()
@@ -690,44 +691,72 @@ const FASTBOOT_VIDS: &[u16] = &[
     0x2949, // Qualcomm (alt)
 ];
 
-/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（单路：`ANDROID_USB_CLASS_ID` 裸接口）。
+/// 校验 `path` 是否为 Fastboot 接口（FF/42/03），是则读取序列号并加入设备列表。
+/// 读取序列号按「hub 描述符 -> 设备树 walk -> 协议层 getvar」三级回退（见各函数注释）。
+unsafe fn try_add_fastboot_device(
+    devices: &mut Vec<WinUsbDeviceInfo>,
+    path: String,
+    devinst: DEVINST,
+) {
+    let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
+    if !is_fastboot_interface(&path) {
+        debug!("接口 '{}' 不是 Fastboot 接口（可能是 ADB 等），跳过", path);
+        return;
+    }
+    let serial = read_serial_via_hub(vid, pid, devinst)
+        .or_else(|| read_serial_walk(devinst))
+        .or_else(|| read_serial_via_fastboot(&path));
+    debug!(
+        "设备接口: '{}' VID={:04X} PID={:04X} 序列号={:?}",
+        path, vid, pid, serial
+    );
+    debug!("匹配 Fastboot 设备");
+    devices.push(WinUsbDeviceInfo {
+        vendor_id: vid,
+        product_id: pid,
+        serial_number: serial,
+        device_name: path,
+        devinst,
+        interface_number: 0,
+    });
+}
+
+/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（双路：ANDROID_USB_CLASS_ID + 全接口枚举）。
 ///
-/// 实测：联发科 LK bootloader(0E8D:201C) 与 userspace fastbootd(18D1:4EE0) 二者均在该 class
-/// GUID 下被枚举到（fastbootd 的 18D1:4EE0 同样注册了 Android USB 接口类，独立 `devices`
-/// 命令已验证能列出）。故单路即可覆盖本设备的两种模式，无需额外路径。
+/// 双路原因（关键修复）：
+/// - 路径① `ANDROID_USB_CLASS_ID`：覆盖已在该 class GUID 下注册的接口（如本机 LK bootloader
+///   0E8D:201C）。这是最直接、最便宜的一路，且与原生 fastboot 行为一致。
+/// - 路径② 全接口枚举（`DIGCF_ALLCLASSES`，GUID=NULL）：覆盖「不在 `ANDROID_USB_CLASS_ID`
+///   下注册」的 WinUSB 形态 fastboot 接口。典型即本机 MediaTek fastbootd 的 `18D1:4EE0`——
+///   它重枚举后 PID 由 0E8D:201C 变为 18D1:4EE0，但其设备接口并未挂在上述 class GUID 下，
+///   仅走路径①会永远抓不到它，导致 `reboot fastboot` 后连接超时（这正是此前反复失败的根因）。
+///   此路对齐 libusb 的 Windows 枚举方式（DIGCF_ALLCLASSES + 按接口类过滤），能发现所有
+///   FF/42/03 的 fastboot 接口，无论其注册在哪个 class GUID 下。
 ///
-/// 旧版曾加「枚举全部设备接口」(DIGCF_ALLCLASSES, GUID=NULL) 作为补充路径，但实测
-/// `SetupDiEnumDeviceInterfaces` 在该组合下返回 `ERROR_INVALID_PARAMETER(87)`，且对本设备无
-/// 额外收益（route① 已覆盖），反而每轮轮询都做一次昂贵且无效的全设备枚举、产生大量 err=87
-/// 噪音——故移除。`reboot fastboot` 后无法重连的真正根因是「发送命令后未释放旧设备(0E8D:201C)
-/// 的 WinUSB 句柄，同一 USB 口无法重枚举为 18D1:4EE0」，已在 main 层发送后 `fb.close()` 修复。
+/// 两路可能各自枚举到**同一物理设备**的不同接口路径（如复合设备的父接口路径与子接口 `MI_xx`
+/// 路径），其 VID/PID/序列号一致，故最后按 `(VID,PID,序列号)` 去重，避免 `devices` 把同一设备
+/// 列出两次；不同序列号的多设备则各自保留。
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
 
-    // 单路：ANDROID_USB_CLASS_ID（覆盖 bootloader 与 fastbootd 两种模式）
+    // 路径①：ANDROID_USB_CLASS_ID
     for (path, devinst) in collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) {
-        let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
-        if !is_fastboot_interface(&path) {
-            debug!("接口 '{}' 不是 Fastboot 接口（可能是 ADB 等），跳过", path);
-            continue;
-        }
-        let serial = read_serial_via_hub(vid, pid, devinst)
-            .or_else(|| read_serial_walk(devinst))
-            .or_else(|| read_serial_via_fastboot(&path));
-        debug!(
-            "设备接口: '{}' VID={:04X} PID={:04X} 序列号={:?}",
-            path, vid, pid, serial
-        );
-        debug!("匹配 Fastboot 设备");
-        devices.push(WinUsbDeviceInfo {
-            vendor_id: vid,
-            product_id: pid,
-            serial_number: serial,
-            device_name: path,
-            devinst,
-            interface_number: 0,
-        });
+        try_add_fastboot_device(&mut devices, path, devinst);
     }
+
+    // 路径②：枚举全部设备接口（DIGCF_ALLCLASSES + GUID=NULL），仅对已知 Fastboot 厂商
+    // (FASTBOOT_VIDS) 的接口调用 is_fastboot_interface 校验 FF/42/03，避免对任意 USB 外设
+    // （鼠标/键盘/摄像头等）做打开尝试。
+    for (path, devinst) in collect_interface_paths(None) {
+        try_add_fastboot_device(&mut devices, path, devinst);
+    }
+
+    // 按 (VID,PID,序列号) 去重：路径①与路径②可能各枚举到同一物理设备的不同接口路径，
+    // 其 VID/PID/序列号一致，需合并；不同序列号的多设备则分别保留。
+    let mut seen = std::collections::HashSet::new();
+    devices.retain(|d| {
+        seen.insert((d.vendor_id, d.product_id, d.serial_number.clone()))
+    });
 
     devices
 }
@@ -808,11 +837,15 @@ unsafe fn collect_interface_paths(guid: Option<&GUID>) -> Vec<(String, DEVINST)>
         out.push((path, devinfo_data.DevInst));
     }
 
-    debug!(
-        "SetupDiEnumDeviceInterfaces 结束 (index={}, err={})",
-        index,
-        GetLastError()
-    );
+    // 正常结束(枚举到末尾)时 GetLastError 为 ERROR_NO_MORE_ITEMS(259)，属预期，不打印，
+    // 避免每轮轮询都刷出一条 err=259 噪音。仅在确有异常时输出诊断。
+    let err = GetLastError();
+    if err != 259 {
+        debug!(
+            "SetupDiEnumDeviceInterfaces 结束 (index={}, err={})",
+            index, err
+        );
+    }
 
     SetupDiDestroyDeviceInfoList(dev_info);
     out
@@ -825,6 +858,10 @@ pub struct WinUsbFastbootClient {
     transport: Transport,
     max_out: usize,
     max_in: usize,
+    /// 连接时记录的设备 VID/PID，用于 reboot 后判断"是否已切换到不同 PID 的新模式"
+    /// （如 bootloader 0E8D:201C -> fastbootd 18D1:4EE0）。
+    pub(crate) vid: u16,
+    pub(crate) pid: u16,
 }
 
 impl WinUsbFastbootClient {
@@ -832,6 +869,29 @@ impl WinUsbFastbootClient {
     /// 无需连接设备，因此同步返回。
     pub fn enumerate() -> Result<Vec<WinUsbDeviceInfo>> {
         Ok(unsafe { find_fastboot_devices() })
+    }
+
+    /// 轻量候选枚举：返回所有已知 Fastboot 厂商（`FASTBOOT_VIDS`）接口的 `(VID, PID)`，
+    /// 仅做 SetupAPI 枚举 + 路径字符串解析，**不打开设备**做 FF/42/03 校验。
+    ///
+    /// 用途：reboot 后的轮询等待（`wait_for_fastboot_return`）。完整 `enumerate()` 会对每个
+    /// 候选接口执行 `CreateFile` + `WinUsb_Initialize` 校验，在多 USB 设备环境下较慢，且个别
+    /// 接口遇 `ACCESS_DENIED` 重试时会放大延迟，导致 30 秒窗口内轮询严重滞后、反而错过设备
+    /// （如 fastbootd 的 `18D1:4EE0`）重枚举出现的瞬间。轮询只需"感知是否有新设备出现"，
+    /// 用此轻量函数即可，待确认出现后再由 `connect` 做完整校验，既快又稳。
+    pub fn enumerate_candidates() -> Vec<(u16, u16)> {
+        let mut out: Vec<(u16, u16)> = Vec::new();
+        let paths = unsafe {
+            let mut v = collect_interface_paths(Some(&ANDROID_USB_CLASS_ID));
+            v.extend(collect_interface_paths(None));
+            v
+        };
+        for (path, _) in paths {
+            if let Some((v, p)) = parse_vid_pid(&path) {
+                out.push((v, p));
+            }
+        }
+        out
     }
 
     /// 连接到 Fastboot 设备
@@ -1470,6 +1530,8 @@ unsafe fn make_winusb_client(
     handle: WINUSB_INTERFACE_HANDLE,
     read_pipe: u8,
     write_pipe: u8,
+    vid: u16,
+    pid: u16,
 ) -> WinUsbFastbootClient {
     WinUsbFastbootClient {
         transport: Transport::WinUsb {
@@ -1480,6 +1542,8 @@ unsafe fn make_winusb_client(
         },
         max_out: 1024 * 1024,
         max_in: 1024,
+        vid,
+        pid,
     }
 }
 
@@ -1506,7 +1570,8 @@ unsafe fn set_winusb_read_timeout(handle: WINUSB_INTERFACE_HANDLE, read_pipe: u8
 ///
 /// 返回 bool = 是否为标准 fastboot 接口：上层据此在「多个 WinUSB 接口」的复合设备上
 /// 优先选择 fastboot 接口，找不到时再退回到任意含批量端点的 WinUSB 接口。
-unsafe fn open_winusb_path(path: &str) -> Option<(WinUsbFastbootClient, bool)> {
+/// `vid`/`pid` 仅用于记录到客户端，供 reboot 后判断设备是否已切换到不同 PID 的新模式。
+unsafe fn open_winusb_path(path: &str, vid: u16, pid: u16) -> Option<(WinUsbFastbootClient, bool)> {
     let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
     // 第 1 步：打开设备句柄（必须 FILE_FLAG_OVERLAPPED，理由同上）。
@@ -1565,7 +1630,7 @@ unsafe fn open_winusb_path(path: &str) -> Option<(WinUsbFastbootClient, bool)> {
         );
         // 为读管道设置传输超时，防止离线命令后设备不回包时 read_raw 一直阻塞。
         set_winusb_read_timeout(winusb_handle, read_pipe);
-        return Some((make_winusb_client(h, winusb_handle, read_pipe, write_pipe), canonical));
+        return Some((make_winusb_client(h, winusb_handle, read_pipe, write_pipe, vid, pid), canonical));
     }
 
     // 复合设备：遍历关联接口 1..=15
@@ -1580,7 +1645,7 @@ unsafe fn open_winusb_path(path: &str) -> Option<(WinUsbFastbootClient, bool)> {
                     iface, read_pipe, write_pipe, canonical
                 );
                 set_winusb_read_timeout(assoc, read_pipe);
-                return Some((make_winusb_client(h, assoc, read_pipe, write_pipe), canonical));
+                return Some((make_winusb_client(h, assoc, read_pipe, write_pipe, vid, pid), canonical));
             }
             WinUsb_Free(assoc);
         }
@@ -1670,7 +1735,7 @@ unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Opti
             continue;
         }
         debug!("[枚举] 匹配 VID/PID 的接口路径: {}", path);
-        if let Some((client, true)) = open_winusb_path(&path) {
+        if let Some((client, true)) = open_winusb_path(&path, dvid, dpid) {
             canonical = Some(client);
         }
     }
@@ -1686,7 +1751,9 @@ unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Opti
 unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient> {
     // 第 1 步：尝试 ANDROID_USB_CLASS_ID 裸接口
     debug!("尝试 ANDROID_USB_CLASS_ID 裸接口: {}", info.device_name);
-    if let Some((client, true)) = open_winusb_path(&info.device_name) {
+    if let Some((client, true)) =
+        open_winusb_path(&info.device_name, info.vendor_id, info.product_id)
+    {
         return Ok(client);
     }
 
@@ -1718,6 +1785,8 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
                     },
                     max_out: 1024 * 1024,
                     max_in: 1024,
+                    vid: info.vendor_id,
+                    pid: info.product_id,
                 });
             }
             CloseHandle(read_pipe);

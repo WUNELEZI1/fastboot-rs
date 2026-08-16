@@ -240,6 +240,7 @@ fn dispatch(
         }
         "reboot" => {
             let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
+            let orig = (fb.vid, fb.pid);
             // 原生 fastboot 对未知重启目标只是按普通重启处理（进入系统）并回 OKAY，
             // 容易因手误而"悄悄进了系统"。这里给出明确警告，避免用户误以为已重启到目标模式。
             if !mode.is_empty()
@@ -260,7 +261,7 @@ fn dispatch(
             // 重启到 bootloader / fastboot / fastbootd 后，设备会重新以 fastboot 模式枚举，
             // 等待其重新出现（与原生 fastboot 的 "< waiting for any device >" 一致）。
             if matches!(mode, "bootloader" | "fastboot" | "fastbootd") {
-                wait_for_fastboot_return(serial, mode);
+                wait_for_fastboot_return(serial, mode, Some(orig));
             }
         }
         // 带连字符的 reboot-* 是 reboot <mode> 的等价别名，统一经 reboot_cmd 生成，
@@ -272,14 +273,15 @@ fn dispatch(
             // 设备据此干净地完成模式切换并重枚举（如 fastbootd 下 PID 由 0E8D:201C 变 18D1:4EE0）。
             // 若保持句柄打开，同一物理 USB 口被旧接口占用，设备无法重枚举成新 PID，导致重连失败。
             fb.close();
-            wait_for_fastboot_return(serial, "bootloader");
+            wait_for_fastboot_return(serial, "bootloader", None);
         }
         "reboot-recovery" => send_no_resp(fb, &reboot_cmd("recovery"), start_total)?,
         "reboot-fastboot" => {
+            let orig = (fb.vid, fb.pid);
             hint_reboot_to_fastboot(fb);
             send_no_resp(fb, &reboot_cmd("fastboot"), start_total)?;
-            fb.close(); // 同上：释放 0E8D:201C 句柄，否则无法重枚举为 18D1:4EE0
-            wait_for_fastboot_return(serial, "fastboot");
+            // send_no_resp 内部已 fb.close() 释放 0E8D:201C 句柄，否则无法重枚举为 18D1:4EE0
+            wait_for_fastboot_return(serial, "fastboot", Some(orig));
         }
         "continue" => send_no_resp(fb, "continue", start_total)?,
         "powerdown" => send_no_resp(fb, "powerdown", start_total)?,
@@ -439,32 +441,40 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
 /// 重启到 bootloader / fastboot / fastbootd 后，轮询枚举等待设备重新以 Fastboot 模式出现，
 /// 与原生 fastboot 的 "< waiting for any device >" 行为一致：设备先断开（重启中）再重新枚举。
 ///
-/// 策略：先等到设备"消失"（确认开始重启），再等到它"重新出现"为 fastboot。
-/// 兼容个别重启后 USB 不主动断开的设备——若已等待超过 8 秒仍可见，也视为就绪。
-fn wait_for_fastboot_return(serial: &Option<String>, target: &str) {
+/// `orig`：发送 reboot 前连接到的设备 (VID,PID)。用于 fastboot/fastbootd 目标判定"已就绪"——
+/// 要求出现**不同于原设备**的 fastboot 设备（重枚举后 PID 已变为 18D1:4EE0），
+/// 避免把重启前残留的 bootloader(0E8D:201C) 误判为已成功切换。bootloader 目标传 None（
+/// 设备会以相同 VID/PID 重新出现，匹配任意 fastboot 设备即可）。
+fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<(u16, u16)>) {
     const TIMEOUT_SECS: u64 = 30;
     eprintln!("< waiting for any device >");
     let start = Instant::now();
     let deadline = start + std::time::Duration::from_secs(TIMEOUT_SECS);
     let mut saw_absent = false;
     while Instant::now() < deadline {
-        let present = match FastbootClient::enumerate() {
-            Ok(devs) => {
-                if devs.is_empty() {
-                    false
-                } else if matches!(target, "fastboot" | "fastbootd") {
-                    // fastbootd(18D1:4EE0) 描述符通常无 serial，且重启后 PID 变化，
-                    // 无法用原序列号精确匹配，以"任意 fastboot 设备出现"为准
-                    // （与原生 fastboot 行为一致；本设备确能进 fastbootd）。
-                    true
-                } else {
-                    match serial {
-                        Some(s) => devs.iter().any(|d| d.serial_number.as_deref() == Some(s.as_str())),
-                        None => true,
-                    }
+        let present = if matches!(target, "fastboot" | "fastbootd") {
+            // fastbootd 目标：轻量候选枚举（不打开设备），避免轮询滞后错过重枚举窗口。
+            // fastbootd 重枚举后 PID 变化（不再是原 bootloader 的 VID/PID），要求出现
+            // 「不同 VID/PID」的候选，避免把重启前残留的 bootloader(0E8D:201C) 误判为已就绪。
+            let cands = FastbootClient::enumerate_candidates();
+            if cands.is_empty() {
+                false
+            } else {
+                match orig {
+                    Some((ov, op)) => cands.iter().any(|(v, p)| !(*v == ov && *p == op)),
+                    None => true,
                 }
             }
-            Err(_) => false,
+        } else {
+            // bootloader 目标：设备以相同 VID/PID 重枚举，用完整枚举 + serial 精确匹配
+            // （轻量候选无 serial，无法区分"残留"与"重枚举后重新出现"）。
+            match FastbootClient::enumerate() {
+                Ok(devs) => match serial {
+                    Some(s) => devs.iter().any(|d| d.serial_number.as_deref() == Some(s.as_str())),
+                    None => !devs.is_empty(),
+                },
+                Err(_) => false,
+            }
         };
         if present {
             // 确认是重启后"重新"出现（此前见过断开），或已等待较久（兼容重启后 USB 不主动断开的设备）
@@ -478,6 +488,16 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str) {
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
     eprintln!("（超时：设备未以 Fastboot 模式重新出现）");
+    // 诊断：打印末次枚举到的候选 VID/PID，帮助区分「重枚举未发生」与「枚举路径未覆盖」。
+    let cands = FastbootClient::enumerate_candidates();
+    if cands.is_empty() {
+        eprintln!("[诊断] 末次枚举未找到任何已知 Fastboot 厂商的 USB 接口。");
+    } else {
+        eprintln!("[诊断] 末次枚举到的候选 VID/PID:");
+        for (v, p) in cands {
+            eprintln!("        {:04X}:{:04X}", v, p);
+        }
+    }
     if matches!(target, "fastboot" | "fastbootd") {
         // 本设备经实测支持 `reboot:fastboot`（曾成功进入 userspace fastbootd，
         // is-userspace:yes）；若超时多为 USB 重枚举较慢或连接瞬态，而非固件不支持。
