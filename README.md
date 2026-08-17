@@ -83,6 +83,45 @@ fastboot-rs [全局选项] <命令> [参数]
 - 离线命令（`reboot` / `continue` / `powerdown`）发送后设备会主动断开，属正常；工具会尽力读取一次 `OKAY` 确认提交。
 - 当前**未实现**压缩镜像（`.gz` / `.br` / `.lz4`）刷写；sparse 镜像已支持。
 
+## 真机验证 / 故障排查
+
+以下以测试设备（联发科 `k69v1_64_k419`，bootloader `0E8D:201C`、fastbootd `18D1:4EE0`）的实测行为为例，供排查参考；不同厂商/设备的模式切换与 PID 可能不同。
+
+### `reboot fastboot` 进入 userspace fastbootd
+
+原生 `fastboot` 用 libusb 走 `DIGCF_ALLCLASSES` 全接口枚举，因此能识别重枚举后的 fastbootd（`18D1:4EE0`）；本工具对齐了这一行为，枚举为双路（`ANDROID_USB_CLASS_ID` + 全接口），按 `(VID,PID,序列号)` 去重。
+
+验证步骤：
+
+```bash
+# 1. 先在 bootloader 模式确认设备
+cargo run -- devices
+#    期望看到 0E8D:201C 及其序列号
+
+# 2. 切换到 fastbootd
+cargo run -- --debug reboot fastboot
+#    期望：OKAY -> "< waiting for any device >" -> 设备已就绪
+#    （USB 重枚举约需 20 秒，请耐心等待）
+
+# 3. 确认已进入 fastbootd
+cargo run -- devices
+#    期望看到 18D1:4EE0（is-userspace:yes）
+```
+
+### 若 `reboot fastboot` 超时（`（超时：设备未以 Fastboot 模式重新出现）`）
+
+工具会在末尾打印 `[诊断]` 候选 VID/PID，据此区分两类问题：
+
+- **诊断列表里有 `18D1:4EE0`（或本设备的 fastbootd PID）但没判就绪** → 是就绪判定逻辑问题，请把完整输出反馈。
+- **诊断列表里没有任何 fastbootd PID** → 重枚举根本没发生，与工具无关（多为设备/USB 瞬态或驱动问题）。建议：
+  - 在 Android 系统内执行 `adb reboot fastboot` 直接进入 fastbootd；
+  - 或用官方 `fastboot reboot fastboot` 确认设备本身支持该切换，再回来测 `devices`。
+
+### 构建与运行环境
+
+- 需要 **Visual Studio 构建工具（含 MSVC 链接器）** 才能产出 `.exe`；仅类型检查可用 `cargo check`（无需链接器）。
+- 从 `target/` 目录内直接运行可能被 Windows Defender 拦截（`Permission denied`），请复制到其它目录（如桌面或 `C:\tools\`）后再运行。
+
 ## License
 
 见 [LICENSE](LICENSE)。
