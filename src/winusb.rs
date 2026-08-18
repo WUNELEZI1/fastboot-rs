@@ -52,6 +52,11 @@ pub fn set_debug(on: bool) {
     DEBUG.store(on, Ordering::SeqCst);
 }
 
+/// 读取调试开关（仅影响诊断/提示输出，不影响 stdout 的 fastboot 风格输出）
+pub fn is_debug() -> bool {
+    DEBUG.load(Ordering::SeqCst)
+}
+
 /// 调试日志（仅在 --debug 时输出到 stderr，不影响 stdout 的 fastboot 风格输出）
 macro_rules! debug {
     ($($arg:tt)*) => {

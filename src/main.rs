@@ -412,6 +412,10 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
 /// (18D1:4EE0) 并重新枚举，工具随后轮询等待其出现。官方 fastboot 亦走此路径，本机实测可行。
 /// 若设备实际进了 Android（未切换），则改用 `adb reboot fastboot` 进入 fastbootd。
 fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
+    // 提示仅调试模式输出：非调试时不向设备发任何多余命令，保持与原生 fastboot 一致的输出。
+    if !winusb::is_debug() {
+        return;
+    }
     // 当前是否处于 bootloader 模式
     let in_bootloader = match fb.get_var("is-userspace") {
         Ok(v) => !v.to_ascii_lowercase().contains("yes"),
@@ -505,12 +509,17 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
         // 正常情况（设备成功切换为 fastbootd 18D1:4EE0）应在上面被 `changed` 分支捕获；
         // 走到这里说明 30s 内未检测到 fastbootd 接口。可能原因：设备进了 Android 系统、
         // 掉了 Preloader/下载模式，或重枚举较慢。给出对应出路，不再误导为"固件不支持"。
-        eprintln!("提示: 设备未以 fastbootd(18D1:4EE0) 模式重新出现。");
-        eprintln!("      若设备实际已在 fastbootd（如官方 fastboot 可见），请重试本命令；");
-        eprintln!("      若设备进了 Android 系统，请用 `adb reboot fastboot` 进入 fastbootd；");
-        eprintln!("      若设备掉了 Preloader/下载模式(VCOM)，请用 mtkclient / SP Flash Tool 操作。");
+        // 以下提示仅调试模式(--debug)输出，避免干扰正常 fastboot 风格输出。
+        if winusb::is_debug() {
+            eprintln!("提示: 设备未以 fastbootd(18D1:4EE0) 模式重新出现。");
+            eprintln!("      若设备实际已在 fastbootd（如官方 fastboot 可见），请重试本命令；");
+            eprintln!("      若设备进了 Android 系统，请用 `adb reboot fastboot` 进入 fastbootd；");
+            eprintln!("      若设备掉了 Preloader/下载模式(VCOM)，请用 mtkclient / SP Flash Tool 操作。");
+        }
     } else {
-        eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
+        if winusb::is_debug() {
+            eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
+        }
     }
 }
 
