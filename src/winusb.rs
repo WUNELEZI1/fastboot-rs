@@ -721,21 +721,17 @@ unsafe fn try_add_fastboot_device(
     });
 }
 
-/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（双路：ANDROID_USB_CLASS_ID + 全接口枚举）。
+/// 通过 SetupAPI 枚举所有 Fastboot 设备接口。
 ///
-/// 双路原因（关键修复）：
-/// - 路径① `ANDROID_USB_CLASS_ID`：覆盖已在该 class GUID 下注册的接口（如本机 LK bootloader
-///   0E8D:201C）。这是最直接、最便宜的一路，且与原生 fastboot 行为一致。
-/// - 路径② 全接口枚举（`DIGCF_ALLCLASSES`，GUID=NULL）：覆盖「不在 `ANDROID_USB_CLASS_ID`
-///   下注册」的 WinUSB 形态 fastboot 接口。典型即本机 MediaTek fastbootd 的 `18D1:4EE0`——
-///   它重枚举后 PID 由 0E8D:201C 变为 18D1:4EE0，但其设备接口并未挂在上述 class GUID 下，
-///   仅走路径①会永远抓不到它，导致 `reboot fastboot` 后连接超时（这正是此前反复失败的根因）。
-///   此路对齐 libusb 的 Windows 枚举方式（DIGCF_ALLCLASSES + 按接口类过滤），能发现所有
-///   FF/42/03 的 fastboot 接口，无论其注册在哪个 class GUID 下。
+/// 仅枚举 `ANDROID_USB_CLASS_ID` 单路。原因（已真机验证）：
+/// bootloader(LK, 0E8D:201C) 与 fastbootd(18D1:4EE0) 的接口都注册在该 Android class GUID 下
+/// （用户真机日志证实 18D1:4EE0 接口路径即带此 GUID 后缀）。曾尝试的 `DIGCF_ALLCLASSES` 全接口
+/// 枚举（route②）不仅多余，还会在设备重启进入 Android 系统后把 ADB/MTP 接口（带 Google(18D1)
+/// 等 FASTBOOT_VIDS 中的 VID）纳入，造成"已切换到 fastbootd"的虚假报就绪，并刷出 err=87 噪音。
+/// 故仅保留单路：fastboot 模式接口始终在该 class 下，足以覆盖两种模式。
 ///
-/// 两路可能各自枚举到**同一物理设备**的不同接口路径（如复合设备的父接口路径与子接口 `MI_xx`
-/// 路径），其 VID/PID/序列号一致，故最后按 `(VID,PID,序列号)` 去重，避免 `devices` 把同一设备
-/// 列出两次；不同序列号的多设备则各自保留。
+/// 同物理设备的不同接口路径（如复合设备的父路径与子接口 `MI_xx` 路径）VID/PID/序列号一致，
+/// 故按 `(VID,PID,序列号)` 去重，避免 `devices` 把同一设备列出两次；不同序列号的多设备各自保留。
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
 
