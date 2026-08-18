@@ -721,25 +721,33 @@ unsafe fn try_add_fastboot_device(
     });
 }
 
-/// 通过 SetupAPI 枚举所有 Fastboot 设备接口。
+/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（双路：ANDROID_USB_CLASS_ID + 全接口枚举）。
 ///
-/// 仅枚举 `ANDROID_USB_CLASS_ID` 单路。原因（已真机验证）：
-/// bootloader(LK, 0E8D:201C) 与 fastbootd(18D1:4EE0) 的接口都注册在该 Android class GUID 下
-/// （用户真机日志证实 18D1:4EE0 接口路径即带此 GUID 后缀）。曾尝试的 `DIGCF_ALLCLASSES` 全接口
-/// 枚举（route②）不仅多余，还会在设备重启进入 Android 系统后把 ADB/MTP 接口（带 Google(18D1)
-/// 等 FASTBOOT_VIDS 中的 VID）纳入，造成"已切换到 fastbootd"的虚假报就绪，并刷出 err=87 噪音。
-/// 故仅保留单路：fastboot 模式接口始终在该 class 下，足以覆盖两种模式。
+/// - 路径① `ANDROID_USB_CLASS_ID`：覆盖直接注册在该 class 下的接口（如本机 LK bootloader
+///   0E8D:201C）。最便宜的一路，与原生 fastboot 行为一致。
+/// - 路径② 全接口枚举（`DIGCF_ALLCLASSES`，GUID=NULL）：覆盖**未注册在 ANDROID_USB_CLASS_ID
+///   下**的 fastboot 接口。实测本机 fastbootd 的 `18D1:4EE0` 仅靠路径①抓不到——它没挂在该
+///   Android class GUID 下（只有 connect 那路的 ALLCLASSES 能连上），导致此前 `reboot fastboot`
+///   后轮询看不见 fastbootd 设备而超时。这是真正的检测 bug，本次修复。
+///
+/// 两路候选都经 `try_add_fastboot_device` 做 FF/42/03 校验，ADB/MTP 等接口（同为 Google VID
+/// 18D1）会被拒，不会误报就绪；err=87 仅属个别接口的调试噪音，已忽略。
 ///
 /// 同物理设备的不同接口路径（如复合设备的父路径与子接口 `MI_xx` 路径）VID/PID/序列号一致，
 /// 故按 `(VID,PID,序列号)` 去重，避免 `devices` 把同一设备列出两次；不同序列号的多设备各自保留。
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
 
-    // 仅枚举 ANDROID_USB_CLASS_ID 下的接口。bootloader(0E8D:201C) 与 fastbootd(18D1:4EE0)
-    // 的接口都注册在该 Android class GUID 下（用户真机日志验证 18D1:4EE0 路径即带此 GUID 后缀），
-    // 无需 DIGCF_ALLCLASSES 全接口枚举。后者不仅多余，还会在设备进入 Android 系统时把 ADB/MTP
-    // 接口（带 Google 等 VID）纳入，造成误判；且会刷出 err=87 噪音（已实测）。
+    // 路径①：ANDROID_USB_CLASS_ID 单路，覆盖直接注册在该 class 下的接口（如本机 LK bootloader
+    // 0E8D:201C）。
     for (path, devinst) in collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) {
+        try_add_fastboot_device(&mut devices, path, devinst);
+    }
+
+    // 路径②：DIGCF_ALLCLASSES 全接口枚举，覆盖未挂在 Android class 下的 fastboot 接口
+    // （实测本机 fastbootd 18D1:4EE0 仅此路可见）。每个候选都经 try_add_fastboot_device 做
+    // FF/42/03 校验，ADB/MTP 会被拒，不会误报就绪。
+    for (path, devinst) in collect_interface_paths(None) {
         try_add_fastboot_device(&mut devices, path, devinst);
     }
 
@@ -863,25 +871,29 @@ impl WinUsbFastbootClient {
         Ok(unsafe { find_fastboot_devices() })
     }
 
-    /// 轻量候选枚举：返回所有已知 Fastboot 厂商（`FASTBOOT_VIDS`）接口的 `(VID, PID)`，
-    /// 仅做 SetupAPI 枚举 + 路径字符串解析，**不打开设备**做 FF/42/03 校验。
+    /// 轻量候选枚举：返回所有「真正 Fastboot 接口」(FF/42/03) 的 `(VID, PID)`，供 reboot 后
+    /// 轮询感知"是否已切换到 fastbootd"。双路枚举（ANDROID_USB_CLASS_ID + DIGCF_ALLCLASSES），
+    /// 覆盖未挂在该 Android class 下的 fastbootd(18D1:4EE0)——此前仅用 ANDROID class 单路，
+    /// 导致 `reboot fastboot` 后轮询看不见 18D1:4EE0 而超时（真正的检测 bug，本次修复）。
     ///
-    /// 用途：reboot 后的轮询等待（`wait_for_fastboot_return`）。完整 `enumerate()` 会对每个
-    /// 候选接口执行 `CreateFile` + `WinUsb_Initialize` 校验，在多 USB 设备环境下较慢，且个别
-    /// 接口遇 `ACCESS_DENIED` 重试时会放大延迟，导致 30 秒窗口内轮询严重滞后、反而错过设备
-    /// （如 fastbootd 的 `18D1:4EE0`）重枚举出现的瞬间。轮询只需"感知是否有新设备出现"，
-    /// 用此轻量函数即可，待确认出现后再由 `connect` 做完整校验，既快又稳。
+    /// 每条候选都经 `is_fastboot_interface` 做 FF/42/03 校验，ADB/MTP 等（同 VID 18D1）会被拒，
+    /// 避免设备进 Android 时误报"已切换到 fastbootd"。相比完整 `enumerate()`，这里只校验接口
+    /// 描述符、不读序列号，开销可控；轮询时实际候选仅少数，不会明显滞后。
     pub fn enumerate_candidates() -> Vec<(u16, u16)> {
-        // 仅枚举 ANDROID_USB_CLASS_ID 下的接口。bootloader(0E8D:201C) 与 fastbootd(18D1:4EE0)
-        // 的接口都注册在该 Android class GUID 下（用户真机日志已验证 18D1:4EE0 路径即带此 GUID
-        // 后缀）。绝不纳入 DIGCF_ALLCLASSES 全接口枚举：设备重启进入 Android 系统后，ADB/MTP
-        // 接口会带上 Google(18D1) 等 FASTBOOT_VIDS 中的 VID，若纳入会误判为"已切换到 fastbootd"
-        // 而虚假报"设备已就绪"。fastboot 模式接口始终在 ANDROID class 下，足以覆盖两种模式。
+        // 双路：先 ANDROID_USB_CLASS_ID，再 DIGCF_ALLCLASSES（GUID=NULL）覆盖不在该 class 下的
+        // fastbootd(18D1:4EE0)。每条候选都做 FF/42/03 校验，拒绝 ADB/MTP，防误报就绪。
         let mut out: Vec<(u16, u16)> = Vec::new();
-        let paths = unsafe { collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) };
-        for (path, _) in paths {
-            if let Some((v, p)) = parse_vid_pid(&path) {
-                out.push((v, p));
+        for guid in [Some(&ANDROID_USB_CLASS_ID), None] {
+            let paths = unsafe { collect_interface_paths(guid) };
+            for (path, _) in paths {
+                if !unsafe { is_fastboot_interface(&path) } {
+                    continue; // 非 FF/42/03（ADB/MTP 等），跳过，防误报
+                }
+                if let Some((v, p)) = parse_vid_pid(&path) {
+                    if !out.contains(&(v, p)) {
+                        out.push((v, p));
+                    }
+                }
             }
         }
         out
