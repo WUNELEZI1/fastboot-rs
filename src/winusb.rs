@@ -18,7 +18,7 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
-    DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::Usb::{
@@ -74,6 +74,27 @@ const ANDROID_USB_CLASS_ID: GUID = GUID {
     data3: 0x407d,
     data4: [0x88, 0x14, 0x9E, 0xD6, 0x73, 0xD0, 0xDD, 0x6B],
 };
+
+/// GUID_DEVINTERFACE_USB_DEVICE
+/// {A5DCBF10-6530-11D2-901F-00C04FB951ED}
+/// 所有 USB 设备接口（含复合设备的 `MI_xx` 子接口）都注册在该 GUID 下；这是 libusb 在 Windows
+/// 上枚举 USB 设备接口所用的 GUID。本机 fastbootd 的 `18D1:4EE0` 未挂在 `ANDROID_USB_CLASS_ID`
+/// 下、仅在此 GUID 可见，故用它替代「`DIGCF_ALLCLASSES` + NULL GUID」全接口枚举。
+/// ⚠️ 实测 `DIGCF_ALLCLASSES` + NULL GUID 在本机 `SetupDiEnumDeviceInterfaces` 首调即返回
+/// ERROR_INVALID_PARAMETER(87)，一个设备都枚举不到，是此前 `reboot fastboot` 轮询看不见
+/// fastbootd 而超时的真正根因，已彻底弃用该组合。
+const GUID_DEVINTERFACE_USB_DEVICE: GUID = GUID {
+    data1: 0xA5DCBF10,
+    data2: 0x6530,
+    data3: 0x11D2,
+    data4: [0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED],
+};
+
+/// 枚举 Fastboot 设备接口时使用的接口类 GUID 列表（双路，均不用 ALLCLASSES）：
+/// - `ANDROID_USB_CLASS_ID`：直接注册在该 class 下的接口（如本机 LK bootloader 0E8D:201C）。
+/// - `GUID_DEVINTERFACE_USB_DEVICE`：所有 USB 设备接口（含复合设备 `MI_xx` 子接口）都在其下，
+///   覆盖 `18D1:4EE0` 等未挂在 Android class 下的 fastbootd 接口。
+const FASTBOOT_ENUM_GUIDS: &[&GUID] = &[&ANDROID_USB_CLASS_ID, &GUID_DEVINTERFACE_USB_DEVICE];
 
 // USB 描述符属性常量
 const ENDPOINT_TRANSFER_TYPE_BULK: u8 = 0x02;
@@ -721,37 +742,34 @@ unsafe fn try_add_fastboot_device(
     });
 }
 
-/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（双路：ANDROID_USB_CLASS_ID + 全接口枚举）。
+/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（双路：ANDROID_USB_CLASS_ID + GUID_DEVINTERFACE_USB_DEVICE）。
 ///
 /// - 路径① `ANDROID_USB_CLASS_ID`：覆盖直接注册在该 class 下的接口（如本机 LK bootloader
 ///   0E8D:201C）。最便宜的一路，与原生 fastboot 行为一致。
-/// - 路径② 全接口枚举（`DIGCF_ALLCLASSES`，GUID=NULL）：覆盖**未注册在 ANDROID_USB_CLASS_ID
-///   下**的 fastboot 接口。实测本机 fastbootd 的 `18D1:4EE0` 仅靠路径①抓不到——它没挂在该
-///   Android class GUID 下（只有 connect 那路的 ALLCLASSES 能连上），导致此前 `reboot fastboot`
-///   后轮询看不见 fastbootd 设备而超时。这是真正的检测 bug，本次修复。
+/// - 路径② `GUID_DEVINTERFACE_USB_DEVICE`：所有 USB 设备接口（含复合设备的 `MI_xx` 子接口）
+///   都注册在该 GUID 下（libusb 在 Windows 上即用它枚举 USB 设备接口）。实测本机 fastbootd 的
+///   `18D1:4EE0` 未挂在 Android class 下、仅靠路径①抓不到，必须从该 GUID 枚举才能看见；此前
+///   `reboot fastboot` 后轮询超时，正是因误用 `DIGCF_ALLCLASSES`+NULL GUID（本机实测首调即
+///   返回 ERROR_INVALID_PARAMETER(87)，枚举不到任何设备）所致，本次改用此具体 GUID 修复。
 ///
 /// 两路候选都经 `try_add_fastboot_device` 做 FF/42/03 校验，ADB/MTP 等接口（同为 Google VID
-/// 18D1）会被拒，不会误报就绪；err=87 仅属个别接口的调试噪音，已忽略。
+/// 18D1）会被拒，不会误报就绪。
 ///
 /// 同物理设备的不同接口路径（如复合设备的父路径与子接口 `MI_xx` 路径）VID/PID/序列号一致，
 /// 故按 `(VID,PID,序列号)` 去重，避免 `devices` 把同一设备列出两次；不同序列号的多设备各自保留。
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
 
-    // 路径①：ANDROID_USB_CLASS_ID 单路，覆盖直接注册在该 class 下的接口（如本机 LK bootloader
-    // 0E8D:201C）。
-    for (path, devinst) in collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) {
-        try_add_fastboot_device(&mut devices, path, devinst);
+    // 双路枚举：ANDROID_USB_CLASS_ID（路径①）+ GUID_DEVINTERFACE_USB_DEVICE（路径②，覆盖
+    // 未挂在 Android class 下的 fastboot 接口，如本机 fastbootd 18D1:4EE0）。每条候选都经
+    // try_add_fastboot_device 做 FF/42/03 校验，ADB/MTP 会被拒，不会误报就绪。
+    for &guid in FASTBOOT_ENUM_GUIDS {
+        for (path, devinst) in collect_interface_paths(guid) {
+            try_add_fastboot_device(&mut devices, path, devinst);
+        }
     }
 
-    // 路径②：DIGCF_ALLCLASSES 全接口枚举，覆盖未挂在 Android class 下的 fastboot 接口
-    // （实测本机 fastbootd 18D1:4EE0 仅此路可见）。每个候选都经 try_add_fastboot_device 做
-    // FF/42/03 校验，ADB/MTP 会被拒，不会误报就绪。
-    for (path, devinst) in collect_interface_paths(None) {
-        try_add_fastboot_device(&mut devices, path, devinst);
-    }
-
-    // 按 (VID,PID,序列号) 去重：路径①与路径②可能各枚举到同一物理设备的不同接口路径，
+    // 按 (VID,PID,序列号) 去重：双路可能各自枚举到同一物理设备的不同接口路径，
     // 其 VID/PID/序列号一致，需合并；不同序列号的多设备则分别保留。
     let mut seen = std::collections::HashSet::new();
     devices.retain(|d| {
@@ -761,18 +779,18 @@ unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     devices
 }
 
-/// 枚举给定 class GUID（传 `None` 表示全部接口类，须配合 `DIGCF_ALLCLASSES`）下的所有
+/// 枚举给定接口类 `guid`（如 `ANDROID_USB_CLASS_ID` 或 `GUID_DEVINTERFACE_USB_DEVICE`）下的所有
 /// 设备接口路径及其 `DEVINST`。仅返回已知 Fastboot/Android 厂商(见 `FASTBOOT_VIDS`)的
 /// 接口路径，避免对无关 USB 设备做后续 `is_fastboot_interface` 打开尝试。
-unsafe fn collect_interface_paths(guid: Option<&GUID>) -> Vec<(String, DEVINST)> {
+///
+/// ⚠️ 此处**不**使用 `DIGCF_ALLCLASSES`+NULL GUID 做全接口枚举：该组合在本机 `SetupDiEnumDeviceInterfaces`
+/// 首调即返回 ERROR_INVALID_PARAMETER(87)，枚举不到任何设备（已实测验证）。改用具体接口类 GUID
+/// 即可正确枚举，且同样能覆盖复合设备的 `MI_xx` 子接口。
+unsafe fn collect_interface_paths(guid: &GUID) -> Vec<(String, DEVINST)> {
     let mut out: Vec<(String, DEVINST)> = Vec::new();
-    let flags = if guid.is_some() {
-        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
-    } else {
-        DIGCF_ALLCLASSES | DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
-    };
+    let flags = DIGCF_PRESENT | DIGCF_DEVICEINTERFACE;
     let dev_info = SetupDiGetClassDevsW(
-        guid.map_or(std::ptr::null(), |g| g as *const GUID),
+        guid as *const GUID,
         std::ptr::null(),
         std::ptr::null_mut(),
         flags,
@@ -789,7 +807,7 @@ unsafe fn collect_interface_paths(guid: Option<&GUID>) -> Vec<(String, DEVINST)>
         if SetupDiEnumDeviceInterfaces(
             dev_info,
             std::ptr::null(),
-            guid.map_or(std::ptr::null(), |g| g as *const GUID),
+            guid as *const GUID,
             index,
             &mut iface_data,
         ) == FALSE
@@ -872,18 +890,19 @@ impl WinUsbFastbootClient {
     }
 
     /// 轻量候选枚举：返回所有「真正 Fastboot 接口」(FF/42/03) 的 `(VID, PID)`，供 reboot 后
-    /// 轮询感知"是否已切换到 fastbootd"。双路枚举（ANDROID_USB_CLASS_ID + DIGCF_ALLCLASSES），
-    /// 覆盖未挂在该 Android class 下的 fastbootd(18D1:4EE0)——此前仅用 ANDROID class 单路，
-    /// 导致 `reboot fastboot` 后轮询看不见 18D1:4EE0 而超时（真正的检测 bug，本次修复）。
+    /// 轮询感知"是否已切换到 fastbootd"。双路枚举（ANDROID_USB_CLASS_ID + GUID_DEVINTERFACE_USB_DEVICE），
+    /// 覆盖未挂在该 Android class 下的 fastbootd(18D1:4EE0)——此前误用 `DIGCF_ALLCLASSES`+NULL GUID
+    /// （本机实测首调即返回 ERROR_INVALID_PARAMETER(87)，一个设备都枚举不到）导致 `reboot fastboot`
+    /// 后轮询看不见 18D1:4EE0 而超时，本次改用具体接口类 GUID 修复。
     ///
     /// 每条候选都经 `is_fastboot_interface` 做 FF/42/03 校验，ADB/MTP 等（同 VID 18D1）会被拒，
     /// 避免设备进 Android 时误报"已切换到 fastbootd"。相比完整 `enumerate()`，这里只校验接口
     /// 描述符、不读序列号，开销可控；轮询时实际候选仅少数，不会明显滞后。
     pub fn enumerate_candidates() -> Vec<(u16, u16)> {
-        // 双路：先 ANDROID_USB_CLASS_ID，再 DIGCF_ALLCLASSES（GUID=NULL）覆盖不在该 class 下的
-        // fastbootd(18D1:4EE0)。每条候选都做 FF/42/03 校验，拒绝 ADB/MTP，防误报就绪。
+        // 双路：ANDROID_USB_CLASS_ID + GUID_DEVINTERFACE_USB_DEVICE（覆盖未挂在该 Android class
+        // 下的 fastbootd 18D1:4EE0）。每条候选都做 FF/42/03 校验，拒绝 ADB/MTP，防误报就绪。
         let mut out: Vec<(u16, u16)> = Vec::new();
-        for guid in [Some(&ANDROID_USB_CLASS_ID), None] {
+        for guid in FASTBOOT_ENUM_GUIDS {
             let paths = unsafe { collect_interface_paths(guid) };
             for (path, _) in paths {
                 if !unsafe { is_fastboot_interface(&path) } {
@@ -1662,89 +1681,93 @@ unsafe fn open_winusb_path(path: &str, vid: u16, pid: u16) -> Option<(WinUsbFast
     None
 }
 
-/// 通过「枚举全部设备接口」连接设备（libusb 在 Windows 上处理复合 USB 设备的做法）。
+/// 通过枚举 USB 设备接口连接设备（libusb 在 Windows 上处理复合 USB 设备的做法）。
 ///
-/// 关键：复合 USB 设备（如联发科 k69v1_64_k419）每个子接口（MI_xx）各自注册**独立的设备
-/// 接口**，且位于父 usbccgp 之外的接口类 GUID 下。若只枚举某个具体 GUID（ANDROID_USB_CLASS_ID
-/// / GUID_DEVINTERFACE_USB_DEVICE），系统只会返回父路径，对其 `WinUsb_Initialize` 必返回错误码 6
-/// （父背后是 usbccgp，不是 WinUSB）。只有枚举**全部**设备接口类（GUID 传 NULL）、再按 VID/PID
-/// 过滤，才能拿到系统给出的真实子接口路径，对该路径 `WinUsb_Initialize` 才会成功。
+/// 关键：复合 USB 设备（如联发科 k69v1_64_k419）每个子接口（`MI_xx`）作为独立设备接口注册在
+/// `GUID_DEVINTERFACE_USB_DEVICE` 下（usbccgp 为每个接口创建子 PDO）。枚举该具体接口类 GUID
+/// 即可同时拿到父路径与 `&MI_xx` 子接口路径，对每个路径尝试 `open_winusb_path`：父路径背后是
+/// usbccgp（非 WinUSB），`WinUsb_Initialize` 返回错误码 6 被跳过；`&MI_xx` 子接口路径
+/// `WinUsb_Initialize` 成功，即真正的 fastboot 接口。
+///
+/// 注意：**不能用** `DIGCF_ALLCLASSES`+NULL GUID——本机实测该组合在 `SetupDiEnumDeviceInterfaces`
+/// 首调即返回 ERROR_INVALID_PARAMETER(87)，枚举不到任何设备。改用具体接口类 GUID 替代。
 ///
 /// `skip`：已在前面步骤尝试过、必失败的父路径，跳过以避免重复尝试与噪音。
 unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Option<WinUsbFastbootClient> {
-    let dev_info = SetupDiGetClassDevsW(
-        std::ptr::null(),
-        std::ptr::null(),
-        std::ptr::null_mut(),
-        DIGCF_ALLCLASSES | DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-    );
-    if dev_info == -1 {
-        return None;
-    }
-
-    let mut index = 0u32;
     // 仅返回「标准 fastboot 接口」(FF/42/03)。严格排除 ADB 接口（同为 WinUSB 但协议为 0x01），
     // 避免 connect 误连到 ADB / modem / diag 等非 fastboot 接口。
     let mut canonical: Option<WinUsbFastbootClient> = None;
-    while canonical.is_none() {
-        let mut iface_data: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
-        iface_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-        // GUID 传 NULL：枚举全部接口类（含复合设备的子接口 MI_xx）
-        if SetupDiEnumDeviceInterfaces(
-            dev_info,
+    for &guid in FASTBOOT_ENUM_GUIDS {
+        let dev_info = SetupDiGetClassDevsW(
+            guid as *const GUID,
             std::ptr::null(),
-            std::ptr::null(),
-            index,
-            &mut iface_data,
-        ) == FALSE
-        {
-            break;
-        }
-        index += 1;
-
-        let mut req: u32 = 0;
-        SetupDiGetDeviceInterfaceDetailW(
-            dev_info,
-            &iface_data,
             std::ptr::null_mut(),
-            0,
-            &mut req,
-            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         );
-        if req == 0 {
+        if dev_info == -1 {
             continue;
         }
-        let mut detail_buf = vec![0u8; req as usize];
-        let detail = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-        (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-        if SetupDiGetDeviceInterfaceDetailW(
-            dev_info,
-            &iface_data,
-            detail,
-            req,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        ) == FALSE
-        {
-            continue;
-        }
-        let path = read_interface_path(detail);
-        if let Some(skip_path) = skip {
-            if path.eq_ignore_ascii_case(skip_path) {
+
+        let mut index = 0u32;
+        while canonical.is_none() {
+            let mut iface_data: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+            iface_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if SetupDiEnumDeviceInterfaces(
+                dev_info,
+                std::ptr::null(),
+                guid as *const GUID,
+                index,
+                &mut iface_data,
+            ) == FALSE
+            {
+                break;
+            }
+            index += 1;
+
+            let mut req: u32 = 0;
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &iface_data,
+                std::ptr::null_mut(),
+                0,
+                &mut req,
+                std::ptr::null_mut(),
+            );
+            if req == 0 {
                 continue;
             }
+            let mut detail_buf = vec![0u8; req as usize];
+            let detail = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &iface_data,
+                detail,
+                req,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) == FALSE
+            {
+                continue;
+            }
+            let path = read_interface_path(detail);
+            if let Some(skip_path) = skip {
+                if path.eq_ignore_ascii_case(skip_path) {
+                    continue;
+                }
+            }
+            let (dvid, dpid) = parse_vid_pid(&path).unwrap_or((0, 0));
+            // VID 必须匹配；PID 可选（某些路径不含 PID 时按 VID 匹配即可）
+            if dvid != vid || (pid != 0 && dpid != 0 && dpid != pid) {
+                continue;
+            }
+            debug!("[枚举] 匹配 VID/PID 的接口路径: {}", path);
+            if let Some((client, true)) = open_winusb_path(&path, dvid, dpid) {
+                canonical = Some(client);
+            }
         }
-        let (dvid, dpid) = parse_vid_pid(&path).unwrap_or((0, 0));
-        // VID 必须匹配；PID 可选（某些路径不含 PID 时按 VID 匹配即可）
-        if dvid != vid || (pid != 0 && dpid != 0 && dpid != pid) {
-            continue;
-        }
-        debug!("[枚举] 匹配 VID/PID 的接口路径: {}", path);
-        if let Some((client, true)) = open_winusb_path(&path, dvid, dpid) {
-            canonical = Some(client);
-        }
+        SetupDiDestroyDeviceInfoList(dev_info);
     }
-    SetupDiDestroyDeviceInfoList(dev_info);
     canonical
 }
 
