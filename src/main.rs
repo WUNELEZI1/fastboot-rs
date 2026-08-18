@@ -628,18 +628,20 @@ fn apply_slot(partition: &str, slot: &Option<String>) -> String {
 }
 
 /// 将 reboot 模式映射为设备命令。
-/// 注意：标准 fastboot 协议中，普通重启必须带冒号（"reboot:"），不带冒号的裸
-/// "reboot" 多数现代 bootloader（如 Google ABL）不识别，会导致无反应。
-/// bootloader 用传统别名 "reboot-bootloader"（已验证对当前设备有效）；
-/// recovery 用 AOSP 风格 "reboot:recovery"；
-/// fastboot/fastbootd 用官方 fastboot 实际发送的 "reboot-fastboot"（连字符，非冒号）。
+/// 注意：本机 MediaTek LK bootloader 按 `reboot-<mode>`（连字符）解析 reboot 子命令，
+/// 与 boardswarm/wuxign 两个 Rust 实现一致；AOSP 官方主机端对 recovery 用 `reboot:recovery`
+/// （冒号），但本机 LK 不识别该形式（实测 `reboot recovery` 无反应），故统一用连字符。
+/// - bootloader -> "reboot-bootloader"（已验证可用）
+/// - recovery   -> "reboot-recovery"（冒号形式本机无效，改连字符）
+/// - fastboot   -> "reboot-fastboot"（官方抓包确认）
+/// 普通重启（无参）仍用 AOSP 的 "reboot:"（冒号，空目标）。
 fn reboot_cmd(mode: &str) -> String {
     match mode {
         "" => "reboot:".to_string(),
         "bootloader" => "reboot-bootloader".to_string(),
-        "recovery" => "reboot:recovery".to_string(),
+        "recovery" => "reboot-recovery".to_string(),
         "fastboot" | "fastbootd" => "reboot-fastboot".to_string(),
-        other => format!("reboot:{other}"),
+        other => format!("reboot-{other}"),
     }
 }
 
