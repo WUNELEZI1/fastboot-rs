@@ -253,8 +253,15 @@ fn dispatch(
                     "      有效目标: bootloader / recovery / fastboot / fastbootd（或留空表示普通重启）。"
                 );
             }
-            // 进入 fastbootd(fastboot/fastbootd 目标)前先做诊断提示，避免误以为工具失效
+            // 进入 fastbootd(fastboot/fastbootd 目标)前：先按官方 fastboot 行为查询
+            // is-userspace；若已在 fastbootd 则直接完成，不再发送重启命令。
             if matches!(mode, "fastboot" | "fastbootd") {
+                if is_already_fastbootd(fb) {
+                    let start_cmd = Instant::now();
+                    println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                    return Ok(());
+                }
                 hint_reboot_to_fastboot(fb);
             }
             send_no_resp(fb, &reboot_cmd(mode), start_total)?;
@@ -278,9 +285,16 @@ fn dispatch(
         "reboot-recovery" => send_no_resp(fb, &reboot_cmd("recovery"), start_total)?,
         "reboot-fastboot" => {
             let orig = (fb.vid, fb.pid);
+            // 官方 fastboot 行为：先查 is-userspace，若已在 fastbootd 则无需重启。
+            if is_already_fastbootd(fb) {
+                let start_cmd = Instant::now();
+                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                return Ok(());
+            }
             hint_reboot_to_fastboot(fb);
             send_no_resp(fb, &reboot_cmd("fastboot"), start_total)?;
-            // send_no_resp 内部已 fb.close() 释放 0E8D:201C 句柄，否则无法重枚举为 18D1:4EE0
+            // send_no_resp 内部已 fb.close() 释放旧句柄，否则设备无法重枚举为 fastbootd
             wait_for_fastboot_return(serial, "fastboot", Some(orig));
         }
         "continue" => send_no_resp(fb, "continue", start_total)?,
@@ -408,25 +422,29 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
     Ok(())
 }
 
-/// 在 bootloader 模式下发送 `reboot:fastboot` 前给出提示：设备将切换为 userspace fastbootd
-/// (18D1:4EE0) 并重新枚举，工具随后轮询等待其出现。官方 fastboot 亦走此路径，本机实测可行。
+/// 查询设备是否已在 userspace fastbootd 模式（is-userspace:yes）。
+/// 设备不支持该变量或查询失败时返回 false（按 bootloader 模式处理）。
+fn is_already_fastbootd(fb: &mut FastbootClient) -> bool {
+    match fb.get_var("is-userspace") {
+        Ok(v) => v.to_ascii_lowercase().contains("yes"),
+        Err(_) => false,
+    }
+}
+
+/// 在 bootloader 模式下发送 `reboot-fastboot` 前给出调试提示：设备将切换为 userspace fastbootd
+/// (18D1:4EE0) 并重新枚举，工具随后轮询等待其出现。
 /// 若设备实际进了 Android（未切换），则改用 `adb reboot fastboot` 进入 fastbootd。
 fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
-    // 提示仅调试模式输出：非调试时不向设备发任何多余命令，保持与原生 fastboot 一致的输出。
+    // 提示仅调试模式输出：非调试时不向 stderr 打印任何提示。
     if !winusb::is_debug() {
         return;
     }
-    // 当前是否处于 bootloader 模式
-    let in_bootloader = match fb.get_var("is-userspace") {
-        Ok(v) => !v.to_ascii_lowercase().contains("yes"),
-        Err(_) => false, // 设备不支持该变量则无法确定，跳过判断
-    };
-    if !in_bootloader {
-        return; // 已在 fastbootd 模式，reboot:fastboot 可正常重启 fastbootd
+    if is_already_fastbootd(fb) {
+        return; // 已在 fastbootd 模式，reboot-fastboot 会原地重启 fastbootd
     }
-    // 已在 bootloader：发送 reboot:fastboot 后设备应切换为 fastbootd(18D1:4EE0) 并重新枚举，
-    // 工具随后轮询等待其重新出现。官方 fastboot 同样如此，本机实测可进入 fastbootd。
-    eprintln!("提示: 当前为 bootloader 模式(is-userspace:no)，即将发送 `reboot:fastboot`。");
+    // 已在 bootloader：发送 reboot-fastboot 后设备应切换为 fastbootd(18D1:4EE0) 并重新枚举，
+    // 工具随后轮询等待其重新出现。
+    eprintln!("提示: 当前为 bootloader 模式(is-userspace:no)，即将发送 `reboot-fastboot`。");
     eprintln!("      设备应切换为 userspace fastbootd(18D1:4EE0) 并重新枚举，工具将等待其出现。");
     eprintln!("      若设备实际进了 Android 系统（未切换为 fastbootd），请改用");
     eprintln!("      `adb reboot fastboot`（在 Android 系统内执行）进入 fastbootd。");
@@ -613,13 +631,14 @@ fn apply_slot(partition: &str, slot: &Option<String>) -> String {
 /// 注意：标准 fastboot 协议中，普通重启必须带冒号（"reboot:"），不带冒号的裸
 /// "reboot" 多数现代 bootloader（如 Google ABL）不识别，会导致无反应。
 /// bootloader 用传统别名 "reboot-bootloader"（已验证对当前设备有效）；
-/// recovery/fastboot 用 AOSP 风格 "reboot:<mode>"。
+/// recovery 用 AOSP 风格 "reboot:recovery"；
+/// fastboot/fastbootd 用官方 fastboot 实际发送的 "reboot-fastboot"（连字符，非冒号）。
 fn reboot_cmd(mode: &str) -> String {
     match mode {
         "" => "reboot:".to_string(),
         "bootloader" => "reboot-bootloader".to_string(),
         "recovery" => "reboot:recovery".to_string(),
-        "fastboot" | "fastbootd" => "reboot:fastboot".to_string(),
+        "fastboot" | "fastbootd" => "reboot-fastboot".to_string(),
         other => format!("reboot:{other}"),
     }
 }
