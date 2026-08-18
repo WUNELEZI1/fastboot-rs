@@ -412,9 +412,11 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
 ///
 /// 诊断口径：设备是否具备 fastbootd 能力，看它有没有 `super` 动态分区——
 /// 有 super 即为动态分区设备，支持 fastbootd；无 super 则为传统 A/B 或 A-only，无 fastbootd。
-/// 实测注意：本机 MediaTek LK bootloader 发送 `reboot:fastboot` 后会重启进入 Android 系统
-/// （LK 未实现 bootloader→fastbootd 切换），而非 fastbootd；可靠进入 fastbootd 的路径是
-/// 在 Android 系统内执行 `adb reboot fastboot`（已验证可用）。此处提前说清，避免用户误以为工具失效。
+/// 实测注意（本机 MediaTek k69v1_64_k419）：发送 `reboot:fastboot` 后设备**不会**进入
+/// Android userspace fastbootd(18D1:4EE0)，而是掉进联发科 Preloader/下载模式(VCOM 串口,
+/// PID=2000)；该模式由 mtkclient/SP Flash Tool 经私有协议访问，fastboot-rs 无法跟随。
+/// 可靠进入真正 fastbootd 的路径是在 Android 系统内执行 `adb reboot fastboot`（已验证可用）。
+/// 此处提前说清，避免用户误以为工具失效。
 fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     // 当前是否处于 bootloader 模式
     let in_bootloader = match fb.get_var("is-userspace") {
@@ -428,10 +430,10 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     let has_super = fb.get_var("partition-size:super").is_ok();
     if has_super {
         eprintln!("提示: 当前为 bootloader 模式(is-userspace:no)，本设备含 super(动态分区)。");
-        eprintln!("      但实测本机 MediaTek LK 发送 `reboot:fastboot` 后会重启进入 Android 系统");
-        eprintln!("      （LK 未实现 bootloader→fastbootd 切换），而非 fastbootd。如需进入");
-        eprintln!("      fastbootd，请在 Android 系统内执行 `adb reboot fastboot`（已验证可用）。");
-        eprintln!("      （Pixel 等设备的 bootloader 原生支持 `reboot:fastboot` 切换；本机不支持。）");
+        eprintln!("      但实测本机 MediaTek 发送 `reboot:fastboot` 后会掉进联发科 Preloader/下载");
+        eprintln!("      模式(VCOM 串口, PID=2000)，并非 fastbootd(18D1:4EE0)，fastboot-rs 无法跟随；");
+        eprintln!("      该模式请改用 mtkclient / SP Flash Tool 操作。如需进入真正的 fastbootd，");
+        eprintln!("      请在 Android 系统内执行 `adb reboot fastboot`（已验证可用）。");
     } else {
         eprintln!("提示: 当前为 bootloader 模式，且本设备无 super 分区(非动态分区)，");
         eprintln!("      不支持 userspace fastbootd。reboot:fastboot 不会进入 fastbootd。");
@@ -513,12 +515,15 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
         }
     }
     if matches!(target, "fastboot" | "fastbootd") {
-        // 本机 MediaTek LK 实测 `reboot:fastboot` 会重启进入 Android 系统而非 fastbootd；
-        // 可靠进入 fastbootd 的路径是 `adb reboot fastboot`（OS 内执行）。
-        eprintln!("提示: 设备未能以 fastbootd 模式重新出现。本机(MediaTek LK)实测 `reboot:fastboot`");
-        eprintln!("      会重启进入 Android 系统（LK 未实现 bootloader→fastbootd 切换），而非 fastbootd。");
-        eprintln!("      请改用 `adb reboot fastboot`（在 Android 系统内执行）进入 fastbootd，");
-        eprintln!("      或在原生支持该切换的 bootloader 上重试。");
+        // 本机 MediaTek 实测 `reboot:fastboot` 会把设备掉进联发科 Preloader/下载模式(VCOM 串口,
+        // PID=2000)，而非 fastbootd(18D1:4EE0)。fastboot-rs 仅说 fastboot 协议，无法跟随 Preloader；
+        // 该模式由 mtkclient / SP Flash Tool 经私有协议访问。要进真正的 fastbootd 须在 Android
+        // 内 `adb reboot fastboot`。
+        eprintln!("提示: 设备未以 fastbootd(18D1:4EE0) 模式重新出现。");
+        eprintln!("      本机 MediaTek 实测 `reboot:fastboot` 会让设备掉进联发科 Preloader/下载模式");
+        eprintln!("      (VCOM 串口, PID=2000)——这是 mtkclient / SP Flash Tool 的私有协议模式，");
+        eprintln!("      fastboot-rs 无法访问。若要进入真正的 Android userspace fastbootd，");
+        eprintln!("      请在 Android 系统内执行 `adb reboot fastboot`（已验证可用）。");
     } else {
         eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
     }
