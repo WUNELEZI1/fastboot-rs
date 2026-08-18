@@ -412,9 +412,9 @@ fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) ->
 ///
 /// 诊断口径：设备是否具备 fastbootd 能力，看它有没有 `super` 动态分区——
 /// 有 super 即为动态分区设备，支持 fastbootd；无 super 则为传统 A/B 或 A-only，无 fastbootd。
-/// 本联发科设备(is-userspace:no, 含 super)经实测支持 `reboot:fastboot`：发送后设备重启，
-/// USB 重枚举（PID 由 bootloader 的 0E8D:201C 变为 fastbootd 的 18D1:4EE0），约需 20 秒
-/// 重新出现，is-userspace 变为 yes。此处提前说清，避免用户误以为工具失效。
+/// 实测注意：本机 MediaTek LK bootloader 发送 `reboot:fastboot` 后会重启进入 Android 系统
+/// （LK 未实现 bootloader→fastbootd 切换），而非 fastbootd；可靠进入 fastbootd 的路径是
+/// 在 Android 系统内执行 `adb reboot fastboot`（已验证可用）。此处提前说清，避免用户误以为工具失效。
 fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     // 当前是否处于 bootloader 模式
     let in_bootloader = match fb.get_var("is-userspace") {
@@ -427,10 +427,11 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     // 是否具备 fastbootd 能力：含 super 动态分区即支持
     let has_super = fb.get_var("partition-size:super").is_ok();
     if has_super {
-        eprintln!("提示: 当前为 bootloader 模式(is-userspace:no)，本设备含 super(动态分区)，");
-        eprintln!("      支持 `reboot:fastboot` 切换到 userspace fastbootd（设备重枚举后");
-        eprintln!("      is-userspace 变为 yes）。切换后 PID 会变化(如 0E8D:201C -> 18D1:4EE0)，");
-        eprintln!("      USB 重枚举约需 20 秒，请稍候等待设备重新出现。");
+        eprintln!("提示: 当前为 bootloader 模式(is-userspace:no)，本设备含 super(动态分区)。");
+        eprintln!("      但实测本机 MediaTek LK 发送 `reboot:fastboot` 后会重启进入 Android 系统");
+        eprintln!("      （LK 未实现 bootloader→fastbootd 切换），而非 fastbootd。如需进入");
+        eprintln!("      fastbootd，请在 Android 系统内执行 `adb reboot fastboot`（已验证可用）。");
+        eprintln!("      （Pixel 等设备的 bootloader 原生支持 `reboot:fastboot` 切换；本机不支持。）");
     } else {
         eprintln!("提示: 当前为 bootloader 模式，且本设备无 super 分区(非动态分区)，");
         eprintln!("      不支持 userspace fastbootd。reboot:fastboot 不会进入 fastbootd。");
@@ -479,9 +480,19 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
             (present, false)
         };
         if present_any {
-            // 出现"不同 PID 设备"(changed) 立即就绪；否则需先见过断开(排除残留 bootloader)，
-            // 或已等待较久（兼容 USB 不主动断开的设备）。
-            if changed || saw_absent || start.elapsed() > std::time::Duration::from_secs(8) {
+            if changed {
+                // fastboot 目标：出现"不同 PID"的 fastboot 候选（bootloader 0E8D:201C ->
+                // fastbootd 18D1:4EE0），是模式切换的强信号，立即判定就绪。绝不依赖
+                // saw_absent/8s 兜底，避免设备重启进 Android 系统(ADB 接口 VID 同为 Google 18D1)
+                // 被误判为已就绪。
+                eprintln!("设备已就绪");
+                return;
+            }
+            // bootloader 目标：设备以相同 VID/PID 重枚举，需先见过断开（排除残留 bootloader）
+            // 或已等待较久（兼容重启后 USB 不主动断开的设备）。
+            if !matches!(target, "fastboot" | "fastbootd")
+                && (saw_absent || start.elapsed() > std::time::Duration::from_secs(8))
+            {
                 eprintln!("设备已就绪");
                 return;
             }
@@ -502,12 +513,12 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
         }
     }
     if matches!(target, "fastboot" | "fastbootd") {
-        // 本设备经实测支持 `reboot:fastboot`（曾成功进入 userspace fastbootd，
-        // is-userspace:yes）；若超时多为 USB 重枚举较慢或连接瞬态，而非固件不支持。
-        eprintln!("提示: 设备未能以 fastbootd 模式重新出现。本设备支持 `reboot:fastboot`");
-        eprintln!("      （曾成功进入 userspace fastbootd，is-userspace:yes），若超时多为 USB");
-        eprintln!("      重枚举较慢或连接瞬态；可稍候再试 `devices`。或在 Android 系统内执行");
-        eprintln!("      `adb reboot fastboot` 直接进入 fastbootd。");
+        // 本机 MediaTek LK 实测 `reboot:fastboot` 会重启进入 Android 系统而非 fastbootd；
+        // 可靠进入 fastbootd 的路径是 `adb reboot fastboot`（OS 内执行）。
+        eprintln!("提示: 设备未能以 fastbootd 模式重新出现。本机(MediaTek LK)实测 `reboot:fastboot`");
+        eprintln!("      会重启进入 Android 系统（LK 未实现 bootloader→fastbootd 切换），而非 fastbootd。");
+        eprintln!("      请改用 `adb reboot fastboot`（在 Android 系统内执行）进入 fastbootd，");
+        eprintln!("      或在原生支持该切换的 bootloader 上重试。");
     } else {
         eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
     }

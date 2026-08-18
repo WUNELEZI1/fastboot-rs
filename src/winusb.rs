@@ -739,15 +739,11 @@ unsafe fn try_add_fastboot_device(
 unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
 
-    // 路径①：ANDROID_USB_CLASS_ID
+    // 仅枚举 ANDROID_USB_CLASS_ID 下的接口。bootloader(0E8D:201C) 与 fastbootd(18D1:4EE0)
+    // 的接口都注册在该 Android class GUID 下（用户真机日志验证 18D1:4EE0 路径即带此 GUID 后缀），
+    // 无需 DIGCF_ALLCLASSES 全接口枚举。后者不仅多余，还会在设备进入 Android 系统时把 ADB/MTP
+    // 接口（带 Google 等 VID）纳入，造成误判；且会刷出 err=87 噪音（已实测）。
     for (path, devinst) in collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) {
-        try_add_fastboot_device(&mut devices, path, devinst);
-    }
-
-    // 路径②：枚举全部设备接口（DIGCF_ALLCLASSES + GUID=NULL），仅对已知 Fastboot 厂商
-    // (FASTBOOT_VIDS) 的接口调用 is_fastboot_interface 校验 FF/42/03，避免对任意 USB 外设
-    // （鼠标/键盘/摄像头等）做打开尝试。
-    for (path, devinst) in collect_interface_paths(None) {
         try_add_fastboot_device(&mut devices, path, devinst);
     }
 
@@ -880,12 +876,13 @@ impl WinUsbFastbootClient {
     /// （如 fastbootd 的 `18D1:4EE0`）重枚举出现的瞬间。轮询只需"感知是否有新设备出现"，
     /// 用此轻量函数即可，待确认出现后再由 `connect` 做完整校验，既快又稳。
     pub fn enumerate_candidates() -> Vec<(u16, u16)> {
+        // 仅枚举 ANDROID_USB_CLASS_ID 下的接口。bootloader(0E8D:201C) 与 fastbootd(18D1:4EE0)
+        // 的接口都注册在该 Android class GUID 下（用户真机日志已验证 18D1:4EE0 路径即带此 GUID
+        // 后缀）。绝不纳入 DIGCF_ALLCLASSES 全接口枚举：设备重启进入 Android 系统后，ADB/MTP
+        // 接口会带上 Google(18D1) 等 FASTBOOT_VIDS 中的 VID，若纳入会误判为"已切换到 fastbootd"
+        // 而虚假报"设备已就绪"。fastboot 模式接口始终在 ANDROID class 下，足以覆盖两种模式。
         let mut out: Vec<(u16, u16)> = Vec::new();
-        let paths = unsafe {
-            let mut v = collect_interface_paths(Some(&ANDROID_USB_CLASS_ID));
-            v.extend(collect_interface_paths(None));
-            v
-        };
+        let paths = unsafe { collect_interface_paths(Some(&ANDROID_USB_CLASS_ID)) };
         for (path, _) in paths {
             if let Some((v, p)) = parse_vid_pid(&path) {
                 out.push((v, p));
