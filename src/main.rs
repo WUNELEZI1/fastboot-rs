@@ -446,13 +446,17 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
 /// VID/PID 重枚举，改用完整枚举 + serial 精确匹配，见下方分支）。
 fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<(u16, u16)>) {
     const TIMEOUT_SECS: u64 = 30;
+    let is_fb_target = matches!(target, "fastboot" | "fastbootd");
     eprintln!("< waiting for any device >");
     let start = Instant::now();
     let deadline = start + std::time::Duration::from_secs(TIMEOUT_SECS);
     let mut saw_absent = false;
+    // 设备重连为「与原设备相同的 VID/PID」（如 bootloader 0E8D:201C 重启后仍是 bootloader），
+    // 说明已 reboot 但**没有**切换成 fastbootd(18D1:4EE 0)。用于区分「重枚举未发生」与「进了 fastbootd」。
+    let mut came_back_as_orig = false;
     while Instant::now() < deadline {
         // present_any：是否有任意 fastboot 候选出现；changed：是否出现"不同于原设备"的候选。
-        let (present_any, changed) = if matches!(target, "fastboot" | "fastbootd") {
+        let (present_any, changed) = if is_fb_target {
             // fastbootd 目标：轻量候选枚举（不打开设备），避免轮询滞后错过重枚举窗口。
             let cands = FastbootClient::enumerate_candidates();
             let present_any = !cands.is_empty();
@@ -481,9 +485,14 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
                 eprintln!("设备已就绪");
                 return;
             }
+            // 出现了设备但 PID 与原设备一致（设备已重连却仍是 bootloader / 未切到 fastbootd）。
+            // 仅在确实经历过「断开→重连」后才记录，排除初始残留状态。
+            if is_fb_target && saw_absent {
+                came_back_as_orig = true;
+            }
             // bootloader 目标：设备以相同 VID/PID 重枚举，需先见过断开（排除残留 bootloader）
             // 或已等待较久（兼容重启后 USB 不主动断开的设备）。
-            if !matches!(target, "fastboot" | "fastbootd")
+            if !is_fb_target
                 && (saw_absent || start.elapsed() > std::time::Duration::from_secs(8))
             {
                 eprintln!("设备已就绪");
@@ -505,21 +514,23 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
             eprintln!("        {:04X}:{:04X}", v, p);
         }
     }
-    if matches!(target, "fastboot" | "fastbootd") {
-        // 正常情况（设备成功切换为 fastbootd 18D1:4EE0）应在上面被 `changed` 分支捕获；
-        // 走到这里说明 30s 内未检测到 fastbootd 接口。可能原因：设备进了 Android 系统、
-        // 掉了 Preloader/下载模式，或重枚举较慢。给出对应出路，不再误导为"固件不支持"。
-        // 以下提示仅调试模式(--debug)输出，避免干扰正常 fastboot 风格输出。
-        if winusb::is_debug() {
+    if is_fb_target {
+        if came_back_as_orig {
+            // 设备确实重启了（曾断开并重连），但重连后仍是原 bootloader PID，并未切到 fastbootd。
+            // 该场景下「掉进 Preloader」是误判：Preloader 是 VCOM(0E8D:2000)，与当前 bootloader
+            // PID(0E8D:201C) 不同。真实情况是本机 bootloader 不支持从 fastboot 协议直接切换至
+            // userspace fastbootd——只有 Android 侧 `adb reboot fastboot` 才能可靠进入。
+            eprintln!("设备已重启，但回到的是 bootloader(原 PID)，未进入 fastbootd(18D1:4EE0)。");
+            eprintln!("本机 bootloader 不支持从 fastboot 协议直接切换至 userspace fastbootd；");
+            eprintln!("若要进入 fastbootd，请先让设备进入 Android，再用 `adb reboot fastboot`。");
+        } else if winusb::is_debug() {
             eprintln!("提示: 设备未以 fastbootd(18D1:4EE0) 模式重新出现。");
             eprintln!("      若设备实际已在 fastbootd（如官方 fastboot 可见），请重试本命令；");
             eprintln!("      若设备进了 Android 系统，请用 `adb reboot fastboot` 进入 fastbootd；");
             eprintln!("      若设备掉了 Preloader/下载模式(VCOM)，请用 mtkclient / SP Flash Tool 操作。");
         }
-    } else {
-        if winusb::is_debug() {
-            eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
-        }
+    } else if winusb::is_debug() {
+        eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
     }
 }
 
