@@ -383,7 +383,7 @@ fn dispatch(
         }
         "erase" => {
             let partition = rest.first().ok_or_else(|| anyhow!("erase 缺少分区名"))?;
-            let target = apply_slot(partition, slot);
+            let target = resolve_partition(fb, partition, slot);
             let start = Instant::now();
             let p = Progress::spinner(&format!("正在擦除 {target}"));
             run_command(fb, &format!("erase:{target}"), start, start_total, true)?;
@@ -392,7 +392,7 @@ fn dispatch(
         "flash" => {
             let partition = rest.first().ok_or_else(|| anyhow!("flash 缺少分区名"))?;
             let image = rest.get(1).ok_or_else(|| anyhow!("flash 缺少镜像路径"))?;
-            let target = apply_slot(partition, slot);
+            let target = resolve_partition(fb, partition, slot);
             // -S/--sparse-limit：官方用于限制 sparse 分片大小。本工具已按设备 max-download-size
             // 自动整包/分片，-S 作为显式覆盖提示（不改变自动行为，避免误用）。
             if let Some(s) = &opts.sparse_limit {
@@ -402,7 +402,7 @@ fn dispatch(
         }
         "format" => {
             let partition = rest.first().ok_or_else(|| anyhow!("format 缺少分区名"))?;
-            let target = apply_slot(partition, slot);
+            let target = resolve_partition(fb, partition, slot);
             let fs_type = rest.get(1).map(|s| s.as_str());
             let start = Instant::now();
             match fb.format_partition(&target, fs_type) {
@@ -1163,6 +1163,35 @@ fn apply_slot(partition: &str, slot: &Option<String>) -> String {
         }
         _ => partition.to_string(),
     }
+}
+
+/// 解析 flash/erase/format 的目标分区名：`--slot` 显式给出时用之；否则若分区是 A/B 槽分区
+/// （设备 `has-slot:<part>` 为 yes），自动补 `current-slot`（如 fastbootd 下 `system` →
+/// `system_b`，与官方 `do_for_partitions` 行为一致）。
+fn resolve_partition(
+    fb: &mut FastbootClient,
+    partition: &str,
+    slot: &Option<String>,
+) -> String {
+    if slot.as_ref().is_some_and(|s| !s.is_empty()) {
+        return apply_slot(partition, slot);
+    }
+    // 分区名已带槽位（system_b / system_a）则原样返回
+    if partition.ends_with("_a") || partition.ends_with("_b") {
+        return partition.to_string();
+    }
+    // 未显式给槽位：查 has-slot，若为 A/B 分区则补 current-slot
+    if let Ok(has) = fb.get_var(&format!("has-slot:{partition}")) {
+        if has.trim().eq_ignore_ascii_case("yes") {
+            if let Ok(cur) = fb.get_var("current-slot") {
+                let cur = cur.trim().trim_start_matches('_');
+                if !cur.is_empty() {
+                    return format!("{partition}_{cur}");
+                }
+            }
+        }
+    }
+    partition.to_string()
 }
 
 /// 将 reboot 模式映射为设备命令。

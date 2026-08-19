@@ -608,4 +608,47 @@ mod tests {
             Err(SparseError::NotSparse)
         ));
     }
+
+    #[test]
+    fn structure_only_no_dontcare_tail() {
+        // format 提速场景：total_size = prefix.len() 时不生成 DONT_CARE 尾，
+        // sparse 只含结构块（expanded_size == prefix.len()，不含整个分区）。
+        let mut raw = Vec::new();
+        for i in 0..64u32 {
+            raw.extend_from_slice(&i.to_le_bytes()); // 非零结构块（RAW）
+        }
+        raw.resize(4096 * 8, 0); // 8 块：前 1 块非零 RAW，其余全零 DONT_CARE
+        let mut out = Vec::new();
+        // 只写结构：total_size = raw.len()，不覆盖"虚拟分区"剩余
+        SparseImage::write_partition_sparse(&raw, 4096, raw.len() as u64, &mut out).unwrap();
+        let img = SparseImage::parse(&out).unwrap();
+        assert_eq!(img.expanded_size(), raw.len() as u64);
+        img.verify_crc().unwrap();
+
+        // 展开内容与 raw 一致（DONT_CARE 区域为展开后的零）
+        let mut expanded = Vec::new();
+        for c in img.chunks() {
+            match c {
+                SparseChunk::Raw(d) => expanded.extend_from_slice(d),
+                SparseChunk::DontCare(b) => expanded.resize(expanded.len() + b as usize, 0),
+                SparseChunk::Fill { value, bytes } => {
+                    let w = value.to_le_bytes();
+                    let mut n = bytes;
+                    while n > 0 {
+                        expanded.extend_from_slice(&w);
+                        n -= 4;
+                    }
+                }
+                SparseChunk::Crc(_) => {}
+            }
+        }
+        assert_eq!(expanded, raw);
+
+        // 对照：覆盖整个分区的版本（total_size 更大）应多出 DONT_CARE 尾
+        let mut full = Vec::new();
+        SparseImage::write_partition_sparse(&raw, 4096, 4096 * 16, &mut full).unwrap();
+        let full_img = SparseImage::parse(&full).unwrap();
+        assert_eq!(full_img.expanded_size(), 4096 * 16);
+        full_img.verify_crc().unwrap();
+    }
 }

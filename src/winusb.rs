@@ -1409,15 +1409,33 @@ impl WinUsbFastbootClient {
     /// format 场景使用：结构前缀只占结构区内存（ext4 ~80KB / f2fs ~16MB），剩余区域以
     /// sparse `DONT_CARE` 表示（设备端解析 sparse 时跳过，不刷写全分区）。整个 sparse 很小，
     /// 一次 `download` 即完成——**不会**像逐块刷零那样写满整个分区。
+    /// format 刷写：先擦除分区（设备原生 erase，极快，清空旧数据），再刷写文件系统结构块。
+    ///
+    /// **关键**：不生成覆盖整个分区的 sparse（结构 + 巨大 DONT_CARE）——本机 MediaTek LK /
+    /// fastbootd 对 sparse 的 DONT_CARE 区域是**写零**而非跳过（实测 `format system_b` 5.6GB
+    /// 花了 13 秒 ≈ 430MB/s 写零，userdata 238GB 直接无响应）。改为：erase 清空剩余区域
+    /// （fastboot 协议原生 erase，毫秒级）+ 只写结构块（几十 KB），快且正确（mkfs 语义下
+    /// 未分配块内容无关紧要）。
     fn flash_sparse_from_prefix(
         &mut self,
         partition: &str,
         prefix: &[u8],
-        partition_size: u64,
+        _partition_size: u64,
     ) -> Result<()> {
+        // 1) 先擦除分区，清空旧数据（设备原生 erase，快）。失败不致命：分区可能不支持 erase，
+        //    此时结构块仍会写入，未分配区保留旧数据（mkfs 语义可接受）。
+        if let Err(e) = self.erase(partition) {
+            debug!("format 前 erase {partition} 失败（忽略，继续写结构）: {e}");
+        }
+        // 2) 只写文件系统结构块：total_size = prefix.len()，不生成 DONT_CARE 尾，
+        //    设备端只写入结构块，不会刷整个分区。
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(prefix, 4096, partition_size, &mut sparse)?;
-        // flash 识别 sparse 后一次 download 整个 sparse 字节（≤ max-download-size），设备端解析
+        crate::sparse::SparseImage::write_partition_sparse(
+            prefix,
+            4096,
+            prefix.len() as u64,
+            &mut sparse,
+        )?;
         self.flash(partition, &sparse, None)
     }
 
