@@ -4,7 +4,25 @@
 //! - 仅 Windows 64 位：USB 后端用系统自带 WinUSB / androidusb.sys，零额外 DLL。
 //! - 纯同步：Fastboot 协议是顺序请求/响应，无需异步运行时（移除 tokio）。
 //! - 手写 CLI 解析：命令集固定，无需 clap，进一步缩减体积、保持可控。
+//! - 自实现错误层（[`crate::error`]）替代 `anyhow`，零外部 crate 依赖。
 
+/// 提前返回错误：`bail!("fmt", args...)`（自实现，替代 `anyhow::bail!`）。
+///
+/// 定义于 crate 根，故对整个 crate（含 `winusb.rs` 等子模块）可见，无需 `use`。
+macro_rules! bail {
+    ($($arg:tt)*) => {
+        return ::core::result::Result::Err($crate::error::Error::msg(::std::format!($($arg)*)))
+    };
+}
+
+/// 构造错误值（不提前返回）：`anyhow!("fmt", args...)`（替代 `anyhow::anyhow!`）。
+macro_rules! anyhow {
+    ($($arg:tt)*) => {
+        $crate::error::Error::msg(::std::format!($($arg)*))
+    };
+}
+
+mod error;
 mod ext4;
 mod f2fs;
 mod progress;
@@ -16,7 +34,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-use anyhow::Result;
+use crate::error::Result;
 use progress::Progress;
 use winusb::{ResponseLine, WinUsbFastbootClient};
 
@@ -26,7 +44,8 @@ type FastbootClient = WinUsbFastbootClient;
 /// 命令执行结果（供调用方决定是否以非零退出码结束）。
 enum CmdOutcome {
     Okay,
-    Fail,
+    /// 设备返回 FAIL。携带设备侧错误消息（若有），供 `-w` 等场景判断是否「分区不存在」等可忽略错误。
+    Fail(Option<String>),
 }
 
 const HELP: &str = r#"fastboot-rs 0.1.0
@@ -201,7 +220,7 @@ fn dispatch(
 ) -> Result<()> {
     match sub {
         "getvar" => {
-            let name = rest.first().ok_or_else(|| anyhow::anyhow!("getvar 缺少变量名"))?;
+            let name = rest.first().ok_or_else(|| anyhow!("getvar 缺少变量名"))?;
             let fast = if name.eq_ignore_ascii_case("all") {
                 "getvar:all".to_string()
             } else {
@@ -212,7 +231,7 @@ fn dispatch(
             run_command(fb, &fast, start, start_total, false)?;
         }
         "erase" => {
-            let partition = rest.first().ok_or_else(|| anyhow::anyhow!("erase 缺少分区名"))?;
+            let partition = rest.first().ok_or_else(|| anyhow!("erase 缺少分区名"))?;
             let target = apply_slot(partition, slot);
             let start = Instant::now();
             let p = Progress::spinner(&format!("正在擦除 {target}"));
@@ -220,13 +239,13 @@ fn dispatch(
             p.finish();
         }
         "flash" => {
-            let partition = rest.first().ok_or_else(|| anyhow::anyhow!("flash 缺少分区名"))?;
-            let image = rest.get(1).ok_or_else(|| anyhow::anyhow!("flash 缺少镜像路径"))?;
+            let partition = rest.first().ok_or_else(|| anyhow!("flash 缺少分区名"))?;
+            let image = rest.get(1).ok_or_else(|| anyhow!("flash 缺少镜像路径"))?;
             let target = apply_slot(partition, slot);
             flash_partition(fb, &target, &PathBuf::from(image.as_str()), start_total)?;
         }
         "format" => {
-            let partition = rest.first().ok_or_else(|| anyhow::anyhow!("format 缺少分区名"))?;
+            let partition = rest.first().ok_or_else(|| anyhow!("format 缺少分区名"))?;
             let target = apply_slot(partition, slot);
             let fs_type = rest.get(1).map(|s| s.as_str());
             let start = Instant::now();
@@ -304,19 +323,19 @@ fn dispatch(
         "continue" => send_no_resp(fb, "continue", start_total)?,
         "powerdown" => send_no_resp(fb, "powerdown", start_total)?,
         "set-active" | "set_active" => {
-            let slot_name = rest.first().ok_or_else(|| anyhow::anyhow!("set-active 缺少槽位"))?;
+            let slot_name = rest.first().ok_or_else(|| anyhow!("set-active 缺少槽位"))?;
             let start = Instant::now();
             run_command(fb, &format!("set_active:{slot_name}"), start, start_total, true)?;
         }
         "flashing" => {
-            let action = rest.first().ok_or_else(|| anyhow::anyhow!("flashing 缺少动作"))?;
+            let action = rest.first().ok_or_else(|| anyhow!("flashing 缺少动作"))?;
             let dev_cmd = match action.as_str() {
                 "unlock" => "flashing unlock",
                 "lock" => "flashing lock",
                 "unlock_critical" => "flashing unlock_critical",
                 "lock_critical" => "flashing lock_critical",
                 "get_unlock_ability" => "flashing get_unlock_ability",
-                other => anyhow::bail!(
+                other => bail!(
                     "未知 flashing 动作: {other}（应为 unlock/lock/unlock_critical/lock_critical/get_unlock_ability）"
                 ),
             };
@@ -325,7 +344,7 @@ fn dispatch(
         }
         "oem" => {
             if rest.is_empty() {
-                anyhow::bail!("oem 缺少命令");
+                bail!("oem 缺少命令");
             }
             let cmd = rest.join(" ");
             let start = Instant::now();
@@ -337,7 +356,7 @@ fn dispatch(
         // 这里用 hard_fail=true 如实上报并以退出码 1 结束，不谎报成功。
         "delete-logical-partition" => {
             let partition =
-                rest.first().ok_or_else(|| anyhow::anyhow!("delete-logical-partition 缺少分区名"))?;
+                rest.first().ok_or_else(|| anyhow!("delete-logical-partition 缺少分区名"))?;
             let target = apply_slot(partition, slot);
             let start = Instant::now();
             run_command(
@@ -352,9 +371,9 @@ fn dispatch(
         // size 支持十进制或 0x 十六进制（parse_size 解析）。
         "resize-logical-partition" => {
             let partition =
-                rest.first().ok_or_else(|| anyhow::anyhow!("resize-logical-partition 缺少分区名"))?;
+                rest.first().ok_or_else(|| anyhow!("resize-logical-partition 缺少分区名"))?;
             let size_str =
-                rest.get(1).ok_or_else(|| anyhow::anyhow!("resize-logical-partition 缺少大小"))?;
+                rest.get(1).ok_or_else(|| anyhow!("resize-logical-partition 缺少大小"))?;
             let size = parse_size(size_str)?;
             let target = apply_slot(partition, slot);
             let start = Instant::now();
@@ -405,7 +424,7 @@ fn run_command(
                 eprintln!("fastboot: error: Command failed");
                 process::exit(1);
             }
-            return Ok(CmdOutcome::Fail);
+            return Ok(CmdOutcome::Fail(Some(r.clone())));
         }
     }
     println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
@@ -600,10 +619,20 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
     for p in ["metadata", "md_udc", "cache"] {
         let start = Instant::now();
         let sp = Progress::spinner(&format!("正在擦除 {p}"));
-        if let CmdOutcome::Fail =
-            run_command(fb, &format!("erase:{p}"), start, start_total, false)?
-        {
-            failed = true;
+        match run_command(fb, &format!("erase:{p}"), start, start_total, false)? {
+            CmdOutcome::Okay => {}
+            // 分区不存在（如本机 MTK 设备无 cache 分区）时，与原生 fastboot 一致：
+            // 提示但不计入致命失败（官方会打印 "partition not found" 后继续）。
+            CmdOutcome::Fail(Some(msg))
+                if msg.contains("doesn't exist")
+                    || msg.contains("not found")
+                    || msg.contains("Partition table") =>
+            {
+                eprintln!("警告: 分区 '{p}' 不存在，跳过（{msg}）");
+            }
+            CmdOutcome::Fail(_) => {
+                failed = true;
+            }
         }
         sp.finish();
     }
@@ -655,7 +684,7 @@ fn parse_size(s: &str) -> Result<u64> {
     } else {
         s.parse::<u64>()
     };
-    v.map_err(|_| anyhow::anyhow!("分区大小必须是数字（字节，支持 0x 十六进制）: {s}"))
+    v.map_err(|_| anyhow!("分区大小必须是数字（字节，支持 0x 十六进制）: {s}"))
 }
 
 /// 列出已连接设备，格式与原生 fastboot 一致：<serial>\t<state>。
@@ -703,7 +732,7 @@ fn connect_fastboot(serial: &Option<String>) -> Result<FastbootClient> {
             }
         }
     }
-    anyhow::bail!("{last_err}")
+    bail!("{last_err}")
 }
 
 /// 单次连接尝试：枚举 -> 按序列号筛选 -> 打开接口。
@@ -714,15 +743,15 @@ fn try_connect_once(serial: &Option<String>) -> Result<FastbootClient> {
         devices
             .into_iter()
             .find(|d| d.serial_number.as_deref() == Some(serial.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("未找到序列号为 '{serial}' 的 Fastboot 设备"))?
+            .ok_or_else(|| anyhow!("未找到序列号为 '{serial}' 的 Fastboot 设备"))?
     } else if devices.is_empty() {
-        anyhow::bail!("未找到 Fastboot 设备（请确认设备已通过 USB 连接并处于 Fastboot 模式）")
+        bail!("未找到 Fastboot 设备（请确认设备已通过 USB 连接并处于 Fastboot 模式）")
     } else if devices.len() > 1 {
         eprintln!("发现多个 Fastboot 设备:");
         for d in &devices {
             eprintln!("  {}", d.serial_number.clone().unwrap_or_default());
         }
-        anyhow::bail!("多个 Fastboot 设备，请使用 -s <序列号> 指定要连接的设备")
+        bail!("多个 Fastboot 设备，请使用 -s <序列号> 指定要连接的设备")
     } else {
         devices.into_iter().next().unwrap()
     };

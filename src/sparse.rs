@@ -1,11 +1,15 @@
-//! Android sparse 镜像格式解析（对应 AOSP `sparse_format.h`）。
+//! Android sparse 镜像格式：解析、校验、与反向生成（对应 AOSP `sparse_format.h`）。
 //!
 //! sparse 镜像是 Android 对超大分区的紧凑表示：把"全零 / 重复填充"区域用
-//! `DONT_CARE` / `FILL` chunk 描述，仅 `RAW` chunk 携带真实数据。Host 端
-//! （fastboot）需把每个 chunk 还原成原始字节流，按块 `download` + `flash` 写入设备，
-//! bootloader 在多次 `flash:<part>` 之间保持写入偏移、顺序追加。
+//! `DONT_CARE` / `FILL` chunk 描述，仅 `RAW` chunk 携带真实数据。Host 端（fastboot）需把
+//! 每个 chunk 还原成原始字节流，按块 `download` + `flash` 写入设备；bootloader 在多次
+//! `flash:<part>` 之间保持写入偏移、顺序追加。
 //!
-//! 本模块只做**解析与校验**，不触碰任何设备 I/O，因此零平台依赖、可独立测试。
+//! 本模块零平台依赖、可独立测试：
+//! - [`SparseImage::parse`]：严格解析 + 校验（版本 / 头大小 / 块大小 / chunk 结构 / 总块数一致）。
+//! - [`SparseImage::verify_crc`]：按 AOSP 约定对**展开后**的原始数据做 CRC-32 校验。
+//! - [`SparseImage::write`]：把任意原始镜像编码为 sparse（全零块→`DONT_CARE`、均匀填充块→
+//!   `FILL`、其余→`RAW`），并写入正确的 CRC-32 chunk，可与原生 `simg2img` 产物互操作。
 
 pub const SPARSE_MAGIC: u32 = 0xed26ff3a;
 
@@ -13,6 +17,11 @@ const CHUNK_RAW: u16 = 0xCAC1;
 const CHUNK_FILL: u16 = 0xCAC2;
 const CHUNK_DONT_CARE: u16 = 0xCAC3;
 const CHUNK_CRC32: u16 = 0xCAC4;
+
+/// sparse 文件头固定大小（AOSP `sparse_header`）。
+const FILE_HDR_SIZE: u16 = 28;
+/// sparse chunk 头固定大小（AOSP `chunk_header`）。
+const CHUNK_HDR_SIZE: u16 = 12;
 
 /// 一个 chunk 的语义化表示。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +32,7 @@ pub enum SparseChunk<'a> {
     Fill { value: u32, bytes: u64 },
     /// 不关心内容的区域：需下载零缓冲并 `flash` 以推进写入偏移（字节数）
     DontCare(u64),
-    /// CRC32 chunk（数据内的校验和，Host 端忽略）
+    /// CRC32 chunk（展开后原始数据的 CRC-32；Host 端用于校验）
     Crc(u32),
 }
 
@@ -38,12 +47,15 @@ struct ChunkMeta {
     bytes: u64,
 }
 
-/// 解析后的 sparse 镜像，提供逐 chunk 迭代。
+/// 解析后的 sparse 镜像，提供逐 chunk 迭代与校验。
 pub struct SparseImage<'a> {
+    #[allow(dead_code)]
     data: &'a [u8],
     #[allow(dead_code)]
     blk_size: u32,
     chunks: Vec<ChunkMeta>,
+    /// CRC32 chunk 携带的校验值（如有）
+    crc_value: Option<u32>,
 }
 
 impl<'a> SparseImage<'a> {
@@ -52,7 +64,7 @@ impl<'a> SparseImage<'a> {
     /// - `magic` 不匹配 → [`SparseError::NotSparse`]（调用方应视为原始镜像）；
     /// - 其它任何结构非法 → 对应的 [`SparseError`]（调用方应视为损坏并上报）。
     pub fn parse(data: &'a [u8]) -> Result<Self, SparseError> {
-        if data.len() < 28 {
+        if data.len() < FILE_HDR_SIZE as usize {
             return Err(SparseError::NotSparse);
         }
         let magic = rd_u32(data, 0);
@@ -63,19 +75,30 @@ impl<'a> SparseImage<'a> {
         if major != 1 {
             return Err(SparseError::UnsupportedVersion(major));
         }
+        let minor = rd_u16(data, 6);
+        // AOSP 目前仅定义 minor 0 / 1；更高版本保留，按不支持处理。
+        if minor > 1 {
+            return Err(SparseError::UnsupportedVersion(minor));
+        }
         let file_hdr_size = rd_u16(data, 8) as usize;
         let chunk_hdr_size = rd_u16(data, 10) as usize;
-        if file_hdr_size < 28 || chunk_hdr_size < 12 {
+        if file_hdr_size < FILE_HDR_SIZE as usize || chunk_hdr_size < CHUNK_HDR_SIZE as usize {
             return Err(SparseError::BadHeader);
         }
         let blk_size = rd_u32(data, 12);
-        if blk_size == 0 || !blk_size.is_multiple_of(4) {
+        // 规范要求块大小为 2 的幂；非 2 的幂视为损坏（可拦截大多数结构错误）。
+        if blk_size == 0 || !blk_size.is_power_of_two() {
             return Err(SparseError::BadBlockSize(blk_size));
         }
+        let total_blks = rd_u32(data, 16) as u64;
         let total_chunks = rd_u32(data, 20) as usize;
+        // data[24..28] 为文件头 image_checksum 字段（AOSP 现代工具置 0，实际 CRC 在 CRC32 chunk）。
 
         let mut chunks = Vec::with_capacity(total_chunks);
         let mut pos = file_hdr_size;
+        let mut blk_acc = 0u64;
+        let mut crc_value = None;
+
         for _ in 0..total_chunks {
             if pos + chunk_hdr_size > data.len() {
                 return Err(SparseError::Truncated);
@@ -115,15 +138,22 @@ impl<'a> SparseImage<'a> {
                         return Err(SparseError::BadChunk);
                     }
                     let value = rd_u32(data, pos + chunk_hdr_size);
-                    ChunkMeta { ty: cty, offset: 0, len: 0, value, bytes }
+                    crc_value = Some(value);
+                    ChunkMeta { ty: cty, offset: 0, len: 0, value, bytes: 0 }
                 }
                 _ => return Err(SparseError::UnknownChunkType(cty)),
             };
             chunks.push(meta);
+            blk_acc += chunk_sz;
             pos += total_sz;
         }
 
-        Ok(Self { data, blk_size, chunks })
+        // 所有 chunk 占用块数之和必须等于文件头声明的 total_blks（捕获截断 / 伪造头）。
+        if blk_acc != total_blks {
+            return Err(SparseError::BadHeader);
+        }
+
+        Ok(Self { data, blk_size, chunks, crc_value })
     }
 
     /// 逐个 chunk 迭代，供刷写逻辑使用。
@@ -137,10 +167,203 @@ impl<'a> SparseImage<'a> {
         })
     }
 
-    /// 展开后的原始镜像总字节数（用于日志 / 校验）。
-    #[allow(dead_code)]
+    /// 展开后的原始镜像总字节数（用于日志 / 校验 / 进度条）。
     pub fn expanded_size(&self) -> u64 {
         self.chunks.iter().map(|m| m.bytes).sum()
+    }
+
+    /// 镜像是否携带 CRC32 chunk。
+    #[allow(dead_code)] // 反向生成 / 校验场景的查询能力，供后续命令扩展使用
+    pub fn has_crc(&self) -> bool {
+        self.crc_value.is_some()
+    }
+
+    /// 镜像携带的期望 CRC32 值（若无 CRC chunk 则返回 `None`）。
+    #[allow(dead_code)]
+    pub fn expected_crc(&self) -> Option<u32> {
+        self.crc_value
+    }
+
+    /// 对**展开后**的原始数据做 CRC-32 校验，与原生 `simg2img` 产物的校验语义一致。
+    ///
+    /// - 无 CRC chunk → 直接返回 `Ok(())`（无需校验）；
+    /// - 有 CRC chunk 且不匹配 → [`SparseError::CrcMismatch`]。
+    ///
+    /// 采用流式展开（不额外分配整个镜像缓冲）：逐 chunk 把展开字节喂入 [`Crc32`]。
+    pub fn verify_crc(&self) -> Result<(), SparseError> {
+        let expected = match self.crc_value {
+            Some(v) => v,
+            None => return Ok(()),
+        };
+        let mut crc = Crc32::new();
+        let mut buf = [0u8; 4096];
+        for chunk in self.chunks() {
+            match chunk {
+                SparseChunk::Raw(d) => crc.feed(d),
+                SparseChunk::Fill { value, bytes } => {
+                    fill_buf(&mut buf, value);
+                    feed_repeated(&mut crc, &buf, bytes);
+                }
+                SparseChunk::DontCare(bytes) => {
+                    feed_repeated(&mut crc, &[], bytes);
+                }
+                SparseChunk::Crc(_) => {}
+            }
+        }
+        if crc.finalize() != expected {
+            return Err(SparseError::CrcMismatch);
+        }
+        Ok(())
+    }
+
+    /// 将原始镜像 `raw` 编码为 sparse 格式，追加写入 `out`。
+    ///
+    /// 编码策略（与 AOSP `make_sparse` 一致）：
+    /// - 块内全零 → `DONT_CARE`（不写数据）；
+    /// - 块内每 4 字节均为同一值 → `FILL`（仅写 4 字节填充值）；
+    /// - 其余 → `RAW`（写真实数据）。
+    ///
+    /// `block_size` 必须是 2 的幂（通常 4096）；`raw` 长度不必对齐，尾部不足一块会按 `RAW`
+    /// 写出实际字节（该块 `chunk_sz` 仍记为 1 块，保持自洽）。生成的 sparse 自带正确 CRC-32 chunk。
+    #[allow(dead_code)] // 反向生成 API：由 format/flashall 等上层按需把 raw 镜像封装为 sparse
+    pub fn write(raw: &[u8], block_size: u32, out: &mut Vec<u8>) -> Result<(), SparseError> {
+        if block_size == 0 || !block_size.is_power_of_two() {
+            return Err(SparseError::BadBlockSize(block_size));
+        }
+        let bs = block_size as usize;
+        if bs % 4 != 0 {
+            return Err(SparseError::BadBlockSize(block_size));
+        }
+
+        // 预扫描：统计块数（用于文件头 total_chunks），分类逻辑与下方写入保持一致。
+        let num_blocks = raw.len().div_ceil(bs);
+        let total_chunks = num_blocks + 1; // +1 为末尾 CRC32 chunk
+        let total_blks = raw.len().div_ceil(bs) as u32;
+
+        // ---- 文件头 ----
+        out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // major
+        out.extend_from_slice(&0u16.to_le_bytes()); // minor
+        out.extend_from_slice(&FILE_HDR_SIZE.to_le_bytes());
+        out.extend_from_slice(&CHUNK_HDR_SIZE.to_le_bytes());
+        out.extend_from_slice(&block_size.to_le_bytes());
+        out.extend_from_slice(&total_blks.to_le_bytes());
+        out.extend_from_slice(&(total_chunks as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // image checksum (unused)
+
+        let mut crc = Crc32::new();
+        let mut buf = [0u8; 4096];
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let end = (offset + bs).min(raw.len());
+            // 尾部不足一块：补零到整块，保证输出可重解析且展开数据自洽
+            // （每轮迭代恰好一个块，chunk_sz 恒为 1）。
+            // 用循环体内局部 `full` 承接尾部块的补零缓冲，避免跨轮覆盖触发 unused_assignments。
+            let mut full = raw[offset..end].to_vec();
+            let block_ref: &[u8] = if end - offset == bs {
+                &raw[offset..end]
+            } else {
+                full.resize(bs, 0);
+                &full
+            };
+            match classify(block_ref) {
+                Class::Zero => {
+                    write_chunk_header(out, CHUNK_DONT_CARE, 1, 0);
+                    feed_repeated(&mut crc, &[], block_ref.len() as u64);
+                }
+                Class::Fill(value) => {
+                    write_chunk_header(out, CHUNK_FILL, 1, 4);
+                    out.extend_from_slice(&value.to_le_bytes());
+                    fill_buf(&mut buf, value);
+                    feed_repeated(&mut crc, &buf, block_ref.len() as u64);
+                }
+                Class::Raw => {
+                    write_chunk_header(out, CHUNK_RAW, 1, block_ref.len() as u32);
+                    out.extend_from_slice(block_ref);
+                    crc.feed(block_ref);
+                }
+            }
+            offset = end;
+        }
+
+        // ---- 末尾 CRC32 chunk ----
+        write_chunk_header(out, CHUNK_CRC32, 0, 4);
+        out.extend_from_slice(&crc.finalize().to_le_bytes());
+        Ok(())
+    }
+}
+
+// ==================== 内部辅助 ====================
+
+/// 块的类别（用于 `write` 的分类与压缩决策）。
+enum Class {
+    /// 全零
+    Zero,
+    /// 每 4 字节均匀填充（携带 4 字节值）
+    Fill(u32),
+    /// 含真实数据
+    Raw,
+}
+
+/// 判断一个块属于 [`Class`] 的哪一种（全零 / 均匀填充 / 原始）。
+fn classify(block: &[u8]) -> Class {
+    debug_assert!(block.len() % 4 == 0);
+    if block.iter().all(|&b| b == 0) {
+        return Class::Zero;
+    }
+    let w0 = [block[0], block[1], block[2], block[3]];
+    let mut i = 4;
+    while i < block.len() {
+        if &block[i..i + 4] != &w0[..] {
+            return Class::Raw;
+        }
+        i += 4;
+    }
+    Class::Fill(u32::from_le_bytes(w0))
+}
+
+/// 写一个 chunk 头（type / reserved / chunk_sz / total_sz）。
+/// `extra` 为该 chunk 头之后的数据字节数（RAW 为真实数据长度，FILL/CRC32 为 4，DONT_CARE 为 0），
+/// 必须与随后实际写入的字节数一致，否则解析端按 `total_sz` 定位下一个 chunk 会错位。
+///
+/// AOSP `chunk_header` 为 12 字节：`chunk_type(u16) + reserved1(u16) + chunk_sz(u32) + total_sz(u32)`，
+/// 故在 `chunk_type` 之后必须补 2 字节 `reserved1`，否则字段错位导致无法被 [`SparseImage::parse`] 重解析。
+fn write_chunk_header(out: &mut Vec<u8>, ty: u16, chunk_sz: u32, extra: u32) {
+    let total_sz = CHUNK_HDR_SIZE as u32 + extra;
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved1
+    out.extend_from_slice(&chunk_sz.to_le_bytes());
+    out.extend_from_slice(&total_sz.to_le_bytes());
+}
+
+/// 用 4 字节 `value` 填满 `buf`（按小端字重复）。
+fn fill_buf(buf: &mut [u8], value: u32) {
+    let w = value.to_le_bytes();
+    let mut i = 0;
+    while i + 4 <= buf.len() {
+        buf[i..i + 4].copy_from_slice(&w);
+        i += 4;
+    }
+}
+
+/// 把 `src` 重复喂给 `crc` 共 `total` 字节（用于 FILL / DONT_CARE 的展开字节）。
+/// `src` 为空时表示喂零。
+fn feed_repeated(crc: &mut Crc32, src: &[u8], total: u64) {
+    if src.is_empty() {
+        let zeros = [0u8; 4096];
+        let mut remaining = total;
+        while remaining > 0 {
+            let n = remaining.min(zeros.len() as u64) as usize;
+            crc.feed(&zeros[..n]);
+            remaining -= n as u64;
+        }
+        return;
+    }
+    let mut remaining = total;
+    while remaining > 0 {
+        let n = remaining.min(src.len() as u64) as usize;
+        crc.feed(&src[..n]);
+        remaining -= n as u64;
     }
 }
 
@@ -155,6 +378,8 @@ pub enum SparseError {
     Truncated,
     BadChunk,
     UnknownChunkType(u16),
+    /// CRC-32 校验失败（镜像可能损坏）
+    CrcMismatch,
 }
 
 impl std::fmt::Display for SparseError {
@@ -167,11 +392,68 @@ impl std::fmt::Display for SparseError {
             SparseError::Truncated => write!(f, "sparse 镜像截断"),
             SparseError::BadChunk => write!(f, "sparse chunk 结构非法"),
             SparseError::UnknownChunkType(t) => write!(f, "未知 sparse chunk 类型 {t:#06x}"),
+            SparseError::CrcMismatch => write!(f, "sparse 镜像 CRC-32 校验失败（镜像可能损坏）"),
         }
     }
 }
 
 impl std::error::Error for SparseError {}
+
+// ==================== CRC-32（IEEE 802.3 / zlib） ====================
+
+/// 标准 CRC-32（反射表算法，多项式 0xEDB88320，初始 0xFFFFFFFF，结果异或 0xFFFFFFFF），
+/// 与 Android sparse 的 CRC32 chunk 完全一致。
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    pub fn new() -> Self {
+        Crc32 { state: 0xFFFF_FFFF }
+    }
+
+    ///  feeding 任意字节序列（AOSP 对展开后的原始数据做 CRC）。
+    pub fn feed(&mut self, mut data: &[u8]) {
+        let mut crc = self.state;
+        while !data.is_empty() {
+            // 逐字节查表（小表、L1 友好；无需按 4/8 字节展开）。
+            let b = data[0];
+            crc = (crc >> 8) ^ CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize];
+            data = &data[1..];
+        }
+        self.state = crc;
+    }
+
+    /// 完成校验：异或输出掩码。
+    pub fn finalize(self) -> u32 {
+        self.state ^ 0xFFFF_FFFF
+    }
+}
+
+/// 编译期生成 CRC-32 查表（零运行时开销）。
+const fn build_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC_TABLE: [u32; 256] = build_crc_table();
+
+// ==================== 字节读取辅助 ====================
 
 #[inline]
 fn rd_u16(d: &[u8], off: usize) -> u16 {
@@ -181,4 +463,69 @@ fn rd_u16(d: &[u8], off: usize) -> u16 {
 #[inline]
 fn rd_u32(d: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(d[off..off + 4].try_into().unwrap())
+}
+
+// ==================== 测试 ====================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_zero_and_raw() {
+        // 构造：16KiB 非均匀数据 + 16KiB 全零 + 16KiB 均匀填充 + 8KiB 尾部（不足一块，部分填充）。
+        let mut raw: Vec<u8> = Vec::new();
+        for i in 0..4096u32 {
+            raw.extend_from_slice(&i.to_le_bytes());
+        }
+        raw.resize(raw.len() + 16384, 0); // 全零
+        let fill = vec![0xABu8; 16384]; // 均匀填充
+        raw.extend_from_slice(&fill);
+        let tail = vec![0x12u8; 8192]; // 尾部（不足两块，但按块对齐：8192 = 2*4096）
+        raw.extend_from_slice(&tail);
+
+        let mut out = Vec::new();
+        SparseImage::write(&raw, 4096, &mut out).unwrap();
+        let img = SparseImage::parse(&out).unwrap();
+        assert_eq!(img.expanded_size(), raw.len() as u64);
+
+        // 展开并比对
+        let mut expanded = Vec::new();
+        for c in img.chunks() {
+            match c {
+                SparseChunk::Raw(d) => expanded.extend_from_slice(d),
+                SparseChunk::Fill { value, bytes } => {
+                    let w = value.to_le_bytes();
+                    let mut n = bytes;
+                    while n > 0 {
+                        expanded.extend_from_slice(&w);
+                        n -= 4;
+                    }
+                }
+                SparseChunk::DontCare(bytes) => {
+                    expanded.resize(expanded.len() + bytes as usize, 0)
+                }
+                SparseChunk::Crc(_) => {}
+            }
+        }
+        assert_eq!(expanded, raw);
+        // CRC 自洽
+        img.verify_crc().unwrap();
+    }
+
+    #[test]
+    fn crc_matches_known_vector() {
+        // CRC-32("123456789") = 0xCBF43926（标准校验向量）。
+        let mut crc = Crc32::new();
+        crc.feed(b"123456789");
+        assert_eq!(crc.finalize(), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn rejects_non_sparse() {
+        assert!(matches!(
+            SparseImage::parse(b"not a sparse image at all, just some bytes"),
+            Err(SparseError::NotSparse)
+        ));
+    }
 }

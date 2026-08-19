@@ -312,12 +312,21 @@ fn superblock_checksum(_sb: &[u8]) -> u32 {
     0
 }
 
-/// 从十六进制字符串解析 u64（支持 0x 前缀）
+/// 从字符串解析 u64，按**十六进制**语义解析（支持可选 `0x`/`0X` 前缀）。
+///
+/// 设备 `partition-size:<part>` 变量在多数 bootloader（含 MediaTek LK）下返回的是**无 `0x`
+/// 前缀的十六进制**（如 `1a638f8000`），而官方 fastboot 会自行补 `0x` 前缀后输出。
+/// 因此这里对无前缀字符串也按十六进制解析（`u64::from_str_radix(s, 16)` 对纯数字串同样
+/// 返回正确的 hex 值），仅当它不含十六进制字符时才回退十进制，兼顾二者。
 pub fn parse_u64_hex(s: &str) -> Result<u64, std::num::ParseIntError> {
+    let s = s.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
-    } else {
-        s.parse()
+        return u64::from_str_radix(hex, 16);
+    }
+    match u64::from_str_radix(s, 16) {
+        Ok(v) => Ok(v),
+        // 字符串不含十六进制字符（如纯十进制 "80000" 仍被 hex 解析为 0x80000，故此处仅兜底）
+        Err(_) => s.parse(),
     }
 }
 
@@ -393,5 +402,16 @@ mod tests {
         assert_eq!(image[dir_block_start + 6], 1); // name_len = 1
         // name 在 offset 8 (inode 4 + rec_len 2 + name_len 1 + file_type 1)
         assert_eq!(image[dir_block_start + 8], b'.'); // name = "."
+    }
+
+    #[test]
+    fn test_parse_u64_hex_variants() {
+        // 带 0x 前缀
+        assert_eq!(parse_u64_hex("0x1A638F8000").unwrap(), 0x1A63_8F80_00);
+        // 无前缀的十六进制（MediaTek LK 的 partition-size 变量格式）
+        assert_eq!(parse_u64_hex("1a638f8000").unwrap(), 0x1A63_8F80_00);
+        assert_eq!(parse_u64_hex("80000").unwrap(), 0x80000);
+        // 带空格
+        assert_eq!(parse_u64_hex(" 0x280000000 ").unwrap(), 0x2_8000_0000);
     }
 }

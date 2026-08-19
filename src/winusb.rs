@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use anyhow::Result;
+use crate::error::Result;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
@@ -69,6 +69,13 @@ macro_rules! debug {
 
 /// 设备节点实例句柄。windows-sys 0.61 未导出该类型；cfgmgr32 中其实质为 u32。
 type DEVINST = u32;
+
+/// 判断错误是否为「端点读超时」（错误码 121 / ERROR_SEM_TIMEOUT）。
+/// 设备处理重操作（erase 大分区等）期间可能长时间不响应 bulk IN，此时 WinUSB 返回 121；
+/// [`read_raw`] 据此对这类瞬态超时做有限重试。
+fn is_sem_timeout(e: &crate::error::Error) -> bool {
+    e.to_string().contains("错误码 121")
+}
 
 // ==================== GUIDs ====================
 
@@ -376,7 +383,7 @@ unsafe fn find_hub_and_connection(
 /// 通过父 hub 发现 Fastboot 接口的批量 IN/OUT 端点序号
 unsafe fn discover_endpoints(vid: u16, pid: u16, devinst: DEVINST) -> Result<(u8, u8)> {
     let (hub, conn) = find_hub_and_connection(vid, pid, devinst).ok_or_else(|| {
-        anyhow::anyhow!("无法打开设备父集线器（设备可能正在重启或 USB 状态不稳定，请稍后重试）")
+        anyhow!("无法打开设备父集线器（设备可能正在重启或 USB 状态不稳定，请稍后重试）")
     })?;
 
     // 读取配置描述符，解析 FF/42/03 接口的批量端点序号
@@ -406,7 +413,7 @@ unsafe fn discover_endpoints(vid: u16, pid: u16, devinst: DEVINST) -> Result<(u8
     ) == FALSE
     {
         CloseHandle(hub);
-        anyhow::bail!("读取配置描述符失败: 错误码 {}", GetLastError());
+        bail!("读取配置描述符失败: 错误码 {}", GetLastError());
     }
     CloseHandle(hub);
 
@@ -450,7 +457,7 @@ unsafe fn discover_endpoints(vid: u16, pid: u16, devinst: DEVINST) -> Result<(u8
         pos += b_len;
     }
     if out_index < 0 || in_index < 0 {
-        anyhow::bail!(
+        bail!(
             "未找到 Fastboot 批量端点 (out={} in={})",
             out_index,
             in_index
@@ -663,7 +670,7 @@ unsafe fn open_pipe(device_name: &str, endpoint_index: u8) -> Result<HANDLE> {
         }
         last_err = GetLastError();
     }
-    anyhow::bail!("无法打开端点管道 (错误码 {})", last_err)
+    bail!("无法打开端点管道 (错误码 {})", last_err)
 }
 
 // ==================== 枚举 ====================
@@ -945,7 +952,7 @@ impl WinUsbFastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        anyhow::bail!("写入端点失败: 错误码 {}", GetLastError());
+                        bail!("写入端点失败: 错误码 {}", GetLastError());
                     }
                 }
                 Transport::WinUsb { handle, write_pipe, .. } => {
@@ -959,7 +966,7 @@ impl WinUsbFastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        anyhow::bail!("写入端点失败: 错误码 {}", GetLastError());
+                        bail!("写入端点失败: 错误码 {}", GetLastError());
                     }
                 }
             }
@@ -967,8 +974,28 @@ impl WinUsbFastbootClient {
         Ok(())
     }
 
-    /// 从 IN 端点读取原始响应数据（Win32 阻塞调用）
+    /// 从 IN 端点读取原始响应数据（Win32 阻塞调用）。
+    ///
+    /// 设备处理重操作（如 erase 大分区 userdata）期间可能长时间不响应 bulk IN，导致
+    /// WinUSB 返回超时（错误码 121 / ERROR_SEM_TIMEOUT）。这里对超时做有限重试，
+    /// 给设备足够时间完成内部操作后返回响应，避免误报"读取失败"。
     fn read_raw(&mut self) -> Result<Vec<u8>> {
+        const MAX_TIMEOUT_RETRIES: u32 = 60;
+        for attempt in 0..MAX_TIMEOUT_RETRIES {
+            match self.read_raw_once() {
+                Err(e) if is_sem_timeout(&e) && attempt + 1 < MAX_TIMEOUT_RETRIES => {
+                    // 设备忙（erase 大分区等），短暂等待后重试
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        unreachable!()
+    }
+
+    /// 单次阻塞读取（不重试），供 [`Self::read_raw`] 调用。
+    fn read_raw_once(&mut self) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; self.max_in.max(64).max(1024)];
         let mut transferred = 0u32;
         unsafe {
@@ -982,7 +1009,7 @@ impl WinUsbFastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        anyhow::bail!("读取端点失败: 错误码 {}", GetLastError());
+                        bail!("读取端点失败: 错误码 {}", GetLastError());
                     }
                 }
                 Transport::WinUsb { handle, read_pipe, .. } => {
@@ -995,7 +1022,7 @@ impl WinUsbFastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        anyhow::bail!("读取端点失败: 错误码 {}", GetLastError());
+                        bail!("读取端点失败: 错误码 {}", GetLastError());
                     }
                 }
             }
@@ -1009,16 +1036,16 @@ impl WinUsbFastbootClient {
     /// 解析单条响应: 4字节状态码 + 数据
     fn parse_resp(bytes: &[u8]) -> Result<FastbootResponse> {
         if bytes.len() < 4 {
-            anyhow::bail!("USB 响应太短: {} 字节", bytes.len());
+            bail!("USB 响应太短: {} 字节", bytes.len());
         }
         let status = std::str::from_utf8(&bytes[..4])
-            .map_err(|e| anyhow::anyhow!("响应状态解析失败: {e}"))?;
+            .map_err(|e| anyhow!("响应状态解析失败: {e}"))?;
         let data_end = bytes[4..]
             .iter()
             .position(|&b| b == 0x00)
             .unwrap_or(bytes.len() - 4);
         let data = std::str::from_utf8(&bytes[4..4 + data_end])
-            .map_err(|e| anyhow::anyhow!("响应数据解析失败: {e}"))?
+            .map_err(|e| anyhow!("响应数据解析失败: {e}"))?
             .trim();
         match status {
             "OKAY" => Ok(FastbootResponse::Okay(data.to_string())),
@@ -1027,10 +1054,10 @@ impl WinUsbFastbootClient {
             "TEXT" => Ok(FastbootResponse::Text(data.to_string())),
             "DATA" => {
                 let size = u32::from_str_radix(data, 16)
-                    .map_err(|_| anyhow::anyhow!("DATA 响应长度解析失败: {data}"))?;
+                    .map_err(|_| anyhow!("DATA 响应长度解析失败: {data}"))?;
                 Ok(FastbootResponse::Data(size))
             }
-            _ => anyhow::bail!("未知响应类型: {status}"),
+            _ => bail!("未知响应类型: {status}"),
         }
     }
 
@@ -1133,7 +1160,7 @@ impl WinUsbFastbootClient {
                     info_acc.push_str(&t);
                 }
                 ResponseLine::Okay(d) => okay = d,
-                ResponseLine::Fail(r) => anyhow::bail!("获取变量失败: {r}"),
+                ResponseLine::Fail(r) => bail!("获取变量失败: {r}"),
                 ResponseLine::Data(_) => {}
             }
         }
@@ -1142,7 +1169,7 @@ impl WinUsbFastbootClient {
         } else if !info_acc.is_empty() {
             Ok(info_acc)
         } else {
-            anyhow::bail!("获取变量失败: {name}")
+            bail!("获取变量失败: {name}")
         }
     }
 
@@ -1155,7 +1182,7 @@ impl WinUsbFastbootClient {
         for l in &lines {
             if let ResponseLine::Fail(r) = l {
                 debug!("命令 '{cmd}' 被设备拒绝: {r}");
-                anyhow::bail!("{r}");
+                bail!("{r}");
             }
         }
         Ok(())
@@ -1177,7 +1204,7 @@ impl WinUsbFastbootClient {
             Err(crate::sparse::SparseError::NotSparse) => {
                 self.flash_raw(partition, image_data, block, progress)
             }
-            Err(e) => anyhow::bail!("sparse 镜像解析失败: {e}"),
+            Err(e) => bail!("sparse 镜像解析失败: {e}"),
         }
     }
 
@@ -1224,7 +1251,7 @@ impl WinUsbFastbootClient {
                 debug!("分区 '{}' 已擦除", partition);
             }
             _ => {
-                anyhow::bail!(
+                bail!(
                     "不支持的文件系统类型: {} (仅支持 ext4/ext3/ext2/f2fs/raw)",
                     fstype
                 );
@@ -1260,6 +1287,11 @@ impl WinUsbFastbootClient {
         block: usize,
         progress: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
+        // 刷写前先做 CRC-32 预校验：展开后的原始数据若与镜像自带的 CRC32 chunk 不符，
+        // 说明镜像已损坏，应在写入设备前即报错（避免把坏数据刷进去）。
+        if let Err(e) = img.verify_crc() {
+            bail!("sparse 镜像校验失败，取消刷写: {e}");
+        }
         for chunk in img.chunks() {
             match chunk {
                 crate::sparse::SparseChunk::Raw(d) => {
@@ -1276,7 +1308,7 @@ impl WinUsbFastbootClient {
                 crate::sparse::SparseChunk::DontCare(bytes) => {
                     self.download_zero(partition, bytes, block, progress.clone())?;
                 }
-                crate::sparse::SparseChunk::Crc(_) => { /* 校验和 chunk，Host 端忽略 */ }
+                crate::sparse::SparseChunk::Crc(_) => { /* 已由 verify_crc 在刷写前校验，此处无需重复处理 */ }
             }
         }
         Ok(())
@@ -1389,9 +1421,9 @@ impl WinUsbFastbootClient {
                 }
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
                 FastbootResponse::Okay(_) => {
-                    anyhow::bail!("下载准备失败: 设备返回 OKAY (预期 DATA)")
+                    bail!("下载准备失败: 设备返回 OKAY (预期 DATA)")
                 }
-                FastbootResponse::Fail(reason) => anyhow::bail!("下载准备失败: {reason}"),
+                FastbootResponse::Fail(reason) => bail!("下载准备失败: {reason}"),
             }
         }
     }
@@ -1452,7 +1484,7 @@ impl WinUsbDataDownload<'_> {
 
     fn update_size(&mut self, size: u32) -> Result<()> {
         if size > self.left {
-            anyhow::bail!(
+            bail!(
                 "下载数据量超过预期: 预期剩余 {} 字节, 实际写入 {} 字节",
                 self.left,
                 size
@@ -1464,7 +1496,7 @@ impl WinUsbDataDownload<'_> {
 
     fn finish(self) -> Result<()> {
         if self.left != 0 {
-            anyhow::bail!(
+            bail!(
                 "下载数据量不匹配: 预期 {} 字节, 剩余 {} 字节未发送",
                 self.size,
                 self.left
@@ -1474,9 +1506,9 @@ impl WinUsbDataDownload<'_> {
             let resp = self.client.read_raw()?;
             match WinUsbFastbootClient::parse_resp(&resp)? {
                 FastbootResponse::Okay(_) => return Ok(()),
-                FastbootResponse::Fail(reason) => anyhow::bail!("下载失败: {reason}"),
+                FastbootResponse::Fail(reason) => bail!("下载失败: {reason}"),
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
-                _ => anyhow::bail!("下载响应异常"),
+                _ => bail!("下载响应异常"),
             }
         }
     }
@@ -1865,7 +1897,7 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
     }
 
     // 三路回退全部失败：给出清晰、可操作的报错，区分"设备没找到"和"找到了但打不开"。
-    anyhow::bail!(
+    bail!(
         "无法打开 Fastboot 设备接口：设备已发现，但三种打开方式（ANDROID 裸接口 / WinUSB 子接口 / androidusb.sys 管道）均失败。\n\
          常见原因：\n\
            1) 设备未处于 Fastboot 模式（确认屏幕显示 fastboot 或 `devices` 能列出）；\n\
