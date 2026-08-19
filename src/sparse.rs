@@ -226,6 +226,10 @@ impl<'a> SparseImage<'a> {
     /// 不超过该值。每片自带独立 CRC-32 chunk（覆盖该片展开数据）。
     pub fn resparse(&self, max_bytes: usize) -> Result<Vec<Vec<u8>>, SparseError> {
         let bs = self.blk_size as u64;
+        // 镜像总块数超出 u32 字段（>4G 块）时无法在分片头表示，提前报错
+        if self.expanded_size().div_ceil(bs) > u32::MAX as u64 {
+            return Err(SparseError::BadHeader);
+        }
         let mut pieces: Vec<Vec<u8>> = Vec::new();
         let mut cur: Vec<&ChunkMeta> = Vec::new();
         // 当前片的 packed 字节预算：文件头 + 末尾 CRC chunk 头 + 4 字节
@@ -288,8 +292,12 @@ impl<'a> SparseImage<'a> {
 
         // 预扫描：统计块数（用于文件头 total_chunks），分类逻辑与下方写入保持一致。
         let num_blocks = raw.len().div_ceil(bs);
+        // 分区块数超出 sparse 文件头 u32 字段（>4G 块）时无法表示，提前报错
+        if num_blocks > u32::MAX as usize {
+            return Err(SparseError::BadHeader);
+        }
         let total_chunks = num_blocks + 1; // +1 为末尾 CRC32 chunk
-        let total_blks = raw.len().div_ceil(bs) as u32;
+        let total_blks = num_blocks as u32;
 
         // ---- 文件头 ----
         out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
@@ -366,7 +374,12 @@ impl<'a> SparseImage<'a> {
             return Err(SparseError::BadHeader);
         }
         let prefix_blocks = (prefix.len() / bs) as u32;
-        let total_blocks = (total_size.div_ceil(block_size as u64)) as u32;
+        let total_blocks_u64 = total_size.div_ceil(block_size as u64);
+        // 分区块数超出 sparse 文件头 u32 字段（>4G 块，如 16TB@4K）时无法表示，提前报错
+        if total_blocks_u64 > u32::MAX as u64 {
+            return Err(SparseError::BadHeader);
+        }
+        let total_blocks = total_blocks_u64 as u32;
         if prefix_blocks > total_blocks {
             return Err(SparseError::BadHeader);
         }

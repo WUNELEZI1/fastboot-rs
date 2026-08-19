@@ -1510,7 +1510,10 @@ impl WinUsbFastbootClient {
         self.flash(partition, &sparse, None, None)
     }
 
-    /// 原始（非 sparse）镜像：按安全块大小分段 download+flash。
+    /// 原始（非 sparse）镜像：按大块分段 download+flash。
+    ///
+    /// download 块大小取设备 `max-download-size`（如 256MB），减少往返（官方 flash 分片同量级）；
+    /// `block`（safe_block_size，≤16MB）仍作为单次 USB 写入块（max_out）。
     fn flash_raw(
         &mut self,
         partition: &str,
@@ -1518,9 +1521,10 @@ impl WinUsbFastbootClient {
         block: usize,
         progress: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
+        let dl_block = self.max_download_size().max(block as u32) as usize;
         let mut off = 0;
         while off < data.len() {
-            let n = (data.len() - off).min(block);
+            let n = (data.len() - off).min(dl_block);
             self.download_and_flash(partition, &data[off..off + n], block, progress.clone())?;
             off += n;
         }

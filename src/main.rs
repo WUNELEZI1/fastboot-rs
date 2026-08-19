@@ -1008,10 +1008,26 @@ fn do_flashall(
         "vendor_dlkm", "vendor_other",
     ];
 
+    // --slot 未给时查一次 current-slot，作为 A/B 分区/镜像的默认槽（避免每个分区重复 getvar）
+    let eff_slot: Option<String> = slot
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fb.get_var("current-slot")
+                .ok()
+                .map(|s| s.trim().trim_start_matches('_').to_string())
+                .filter(|s| !s.is_empty())
+        });
+
     // 3a) 先刷 boot 关键分区
     for name in boot_images {
-        let (partition, path) = resolve_image(dir, name, slot);
+        let (partition, path) = resolve_image(dir, name, &eff_slot);
         let Some(path) = path else { continue };
+        let partition = eff_slot
+            .as_ref()
+            .filter(|_| !partition.ends_with("_a") && !partition.ends_with("_b"))
+            .map(|s| format!("{partition}_{s}"))
+            .unwrap_or(partition);
         println!("--------------------------------------------");
         println!("Flashing {partition}");
         let data = fs::read(&path).map_err(|e| anyhow!("读取 {name} 镜像失败: {e}"))?;
@@ -1019,10 +1035,37 @@ fn do_flashall(
         flash_image(fb, &partition, &data, start_total)?;
     }
 
+    // 3a.5) 同步 super 分区（官方 UpdateSuperTask）：镜像目录存在 super.img / super_empty.img 时刷写
+    let super_img = ["super.img", "super_empty.img"]
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.is_file());
+    if let Some(super_path) = super_img {
+        println!("--------------------------------------------");
+        println!("Flashing super");
+        let data = fs::read(&super_path).map_err(|e| anyhow!("读取 super 镜像失败: {e}"))?;
+        let start_cmd = Instant::now();
+        match fb.update_super(&data) {
+            Ok(()) => {
+                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            }
+            Err(e) => {
+                eprintln!("FAILED (remote: '{e}')");
+                process::exit(1);
+            }
+        }
+    }
+
     // 3b) 刷 OS 分区
     for name in os_images {
-        let (partition, path) = resolve_image(dir, name, slot);
+        let (partition, path) = resolve_image(dir, name, &eff_slot);
         let Some(path) = path else { continue };
+        let partition = eff_slot
+            .as_ref()
+            .filter(|_| !partition.ends_with("_a") && !partition.ends_with("_b"))
+            .map(|s| format!("{partition}_{s}"))
+            .unwrap_or(partition);
         println!("--------------------------------------------");
         println!("Flashing {partition}");
         let data = fs::read(&path).map_err(|e| anyhow!("读取 {name} 镜像失败: {e}"))?;
