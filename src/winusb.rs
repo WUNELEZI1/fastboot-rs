@@ -11,7 +11,8 @@
 #![allow(non_snake_case, non_upper_case_globals, dead_code, unsafe_op_in_unsafe_fn)]
 #![allow(clippy::upper_case_acronyms, clippy::collapsible_if)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::Result;
 use windows_sys::core::GUID;
@@ -1163,12 +1164,19 @@ impl WinUsbFastbootClient {
     /// 刷写分区。自动识别 sparse 镜像（Android sparse 格式）并按 chunk 还原写入；
     /// 原始镜像则整体下载后 `flash`。bootloader 在多次 `flash:<part>` 之间保持写入偏移，
     /// 因此每个 chunk 单独 `download`+`flash` 即可顺序写满分区。
-    pub fn flash(&mut self, partition: &str, image_data: &[u8]) -> Result<()> {
+    pub fn flash(
+        &mut self,
+        partition: &str,
+        image_data: &[u8],
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<()> {
         // 仅查询一次 max-download-size，并据其作为单次 USB 写入块大小（减少 WritePipe 调用次数）
         let block = self.safe_block_size();
         match crate::sparse::SparseImage::parse(image_data) {
-            Ok(img) => self.flash_sparse(partition, &img, block),
-            Err(crate::sparse::SparseError::NotSparse) => self.flash_raw(partition, image_data, block),
+            Ok(img) => self.flash_sparse(partition, &img, block, progress),
+            Err(crate::sparse::SparseError::NotSparse) => {
+                self.flash_raw(partition, image_data, block, progress)
+            }
             Err(e) => anyhow::bail!("sparse 镜像解析失败: {e}"),
         }
     }
@@ -1195,13 +1203,13 @@ impl WinUsbFastbootClient {
             "ext4" | "ext3" | "ext2" => {
                 debug!("文件系统: {} (分区: '{}', 大小: {} 字节)", fstype, partition, size);
                 let image = crate::ext4::create_minimal_ext4(size);
-                self.flash(partition, &image)?;
+                self.flash(partition, &image, None)?;
                 debug!("分区 '{}' 已格式化为 {}", partition, fstype);
             }
             "f2fs" => {
                 debug!("文件系统: f2fs (分区: '{}', 大小: {} 字节)", partition, size);
                 let image = crate::f2fs::create_minimal_f2fs(size);
-                self.flash(partition, &image)?;
+                self.flash(partition, &image, None)?;
                 debug!("分区 '{}' 已格式化为 f2fs", partition);
             }
             "raw" => {
@@ -1228,11 +1236,17 @@ impl WinUsbFastbootClient {
     // ==================== sparse / 逻辑分区 辅助 ====================
 
     /// 原始（非 sparse）镜像：按安全块大小分段 download+flash。
-    fn flash_raw(&mut self, partition: &str, data: &[u8], block: usize) -> Result<()> {
+    fn flash_raw(
+        &mut self,
+        partition: &str,
+        data: &[u8],
+        block: usize,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<()> {
         let mut off = 0;
         while off < data.len() {
             let n = (data.len() - off).min(block);
-            self.download_and_flash(partition, &data[off..off + n], block)?;
+            self.download_and_flash(partition, &data[off..off + n], block, progress.clone())?;
             off += n;
         }
         Ok(())
@@ -1244,6 +1258,7 @@ impl WinUsbFastbootClient {
         partition: &str,
         img: &crate::sparse::SparseImage<'_>,
         block: usize,
+        progress: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
         for chunk in img.chunks() {
             match chunk {
@@ -1251,15 +1266,15 @@ impl WinUsbFastbootClient {
                     let mut off = 0;
                     while off < d.len() {
                         let n = (d.len() - off).min(block);
-                        self.download_and_flash(partition, &d[off..off + n], block)?;
+                        self.download_and_flash(partition, &d[off..off + n], block, progress.clone())?;
                         off += n;
                     }
                 }
                 crate::sparse::SparseChunk::Fill { value, bytes } => {
-                    self.download_fill(partition, value, bytes, block)?;
+                    self.download_fill(partition, value, bytes, block, progress.clone())?;
                 }
                 crate::sparse::SparseChunk::DontCare(bytes) => {
-                    self.download_zero(partition, bytes, block)?;
+                    self.download_zero(partition, bytes, block, progress.clone())?;
                 }
                 crate::sparse::SparseChunk::Crc(_) => { /* 校验和 chunk，Host 端忽略 */ }
             }
@@ -1268,10 +1283,16 @@ impl WinUsbFastbootClient {
     }
 
     /// 下载一段数据并立即 flash 到分区（bootloader 在多次 flash 间保持偏移、顺序追加）。
-    fn download_and_flash(&mut self, partition: &str, data: &[u8], block: usize) -> Result<()> {
+    fn download_and_flash(
+        &mut self,
+        partition: &str,
+        data: &[u8],
+        block: usize,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<()> {
         // 用安全块大小作为单次 USB 写入上限，减少 WritePipe 调用（默认 1MiB 过小）
         self.max_out = block;
-        let mut dl = self.start_download(data.len() as u32)?;
+        let mut dl = self.start_download(data.len() as u32, progress)?;
         dl.send_all(data)?;
         dl.finish()?;
         // flash 命令：设备返回 OKAY(成功) 或 FAIL(失败)，必须检查响应，
@@ -1286,6 +1307,7 @@ impl WinUsbFastbootClient {
         value: u32,
         bytes: u64,
         block: usize,
+        progress: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
         let pattern = value.to_le_bytes();
         let mut buf = vec![0u8; block];
@@ -1295,19 +1317,25 @@ impl WinUsbFastbootClient {
         let mut remaining = bytes;
         while remaining > 0 {
             let n = (remaining as usize).min(block);
-                self.download_and_flash(partition, &buf[..n], block)?;
-                remaining -= n as u64;
+            self.download_and_flash(partition, &buf[..n], block, progress.clone())?;
+            remaining -= n as u64;
         }
         Ok(())
     }
 
     /// DONT_CARE 区域：下载零并 flash 以推进写入偏移（与原生 fastboot 行为一致）。
-    fn download_zero(&mut self, partition: &str, bytes: u64, block: usize) -> Result<()> {
+    fn download_zero(
+        &mut self,
+        partition: &str,
+        bytes: u64,
+        block: usize,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<()> {
         let zeros = vec![0u8; block];
         let mut remaining = bytes;
         while remaining > 0 {
             let n = (remaining as usize).min(block);
-            self.download_and_flash(partition, &zeros[..n], block)?;
+            self.download_and_flash(partition, &zeros[..n], block, progress.clone())?;
             remaining -= n as u64;
         }
         Ok(())
@@ -1341,7 +1369,11 @@ impl WinUsbFastbootClient {
     // ==================== 内部辅助 ====================
 
     /// 启动下载
-    fn start_download(&mut self, size: u32) -> Result<WinUsbDataDownload<'_>> {
+    fn start_download(
+        &mut self,
+        size: u32,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<WinUsbDataDownload<'_>> {
         self.send_data(format!("download:{size:08x}").as_bytes())
             ?;
         loop {
@@ -1352,6 +1384,7 @@ impl WinUsbFastbootClient {
                         client: self,
                         size,
                         left: size,
+                        progress,
                     });
                 }
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
@@ -1396,6 +1429,7 @@ struct WinUsbDataDownload<'a> {
     client: &'a mut WinUsbFastbootClient,
     size: u32,
     left: u32,
+    progress: Option<Arc<AtomicU64>>,
 }
 
 impl WinUsbDataDownload<'_> {
@@ -1407,6 +1441,10 @@ impl WinUsbDataDownload<'_> {
             let chunk_size = data.len().min(max_out);
             let chunk = &data[..chunk_size];
             self.client.send_data(chunk)?;
+            // 累加已发送字节，供进度条渲染线程显示（主同步 + 异步进度条）。
+            if let Some(p) = &self.progress {
+                p.fetch_add(chunk_size as u64, Ordering::Relaxed);
+            }
             data = &data[chunk_size..];
         }
         Ok(())

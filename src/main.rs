@@ -7,6 +7,7 @@
 
 mod ext4;
 mod f2fs;
+mod progress;
 mod sparse;
 mod winusb;
 
@@ -16,6 +17,7 @@ use std::process;
 use std::time::Instant;
 
 use anyhow::Result;
+use progress::Progress;
 use winusb::{ResponseLine, WinUsbFastbootClient};
 
 /// 设备命令分发使用的客户端类型（Windows WinUSB 后端）。
@@ -213,7 +215,9 @@ fn dispatch(
             let partition = rest.first().ok_or_else(|| anyhow::anyhow!("erase 缺少分区名"))?;
             let target = apply_slot(partition, slot);
             let start = Instant::now();
+            let p = Progress::spinner(&format!("正在擦除 {target}"));
             run_command(fb, &format!("erase:{target}"), start, start_total, true)?;
+            p.finish();
         }
         "flash" => {
             let partition = rest.first().ok_or_else(|| anyhow::anyhow!("flash 缺少分区名"))?;
@@ -452,27 +456,28 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
 
 /// 重启到 bootloader / fastboot / fastbootd 后，轮询枚举等待设备重新以 Fastboot 模式出现，
 /// 与原生 fastboot 的 "< waiting for any device >" 行为一致：设备先断开（重启中）再重新枚举。
+/// 等待是**无限**的——用户按 Ctrl-C 中断；这与原生 fastboot 的等待语义一致，也避免
+/// 在慢速重启 / 大镜像设备启动时误判超时。
 ///
 /// 就绪判定（兼容两种切换形态）：
 /// - `changed`：出现了**不同于原设备**的 fastboot 候选（如 bootloader 0E8D:201C ->
 ///   fastbootd 18D1:4EE0），这是 PID 变化的强信号，立即判定就绪。
 /// - `saw_absent`：设备曾断开后再重连（兼容 PID 不变化的情况，例如已在 fastbootd 内再次
 ///   `reboot fastboot` 重启，PID 仍是 18D1:4EE0）。
-/// - 兜底：已等待超过 8 秒（兼容个别重启后 USB 不主动断开的设备）。
+/// - 兜底：bootloader 目标已等待超过 8 秒（兼容个别重启后 USB 不主动断开的设备）。
 ///
 /// `orig`：发送 reboot 前连接到的设备 (VID,PID)；bootloader 目标传 None（设备以相同
 /// VID/PID 重枚举，改用完整枚举 + serial 精确匹配，见下方分支）。
 fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<(u16, u16)>) {
-    const TIMEOUT_SECS: u64 = 30;
     let is_fb_target = matches!(target, "fastboot" | "fastbootd");
     eprintln!("< waiting for any device >");
     let start = Instant::now();
-    let deadline = start + std::time::Duration::from_secs(TIMEOUT_SECS);
     let mut saw_absent = false;
     // 设备重连为「与原设备相同的 VID/PID」（如 bootloader 0E8D:201C 重启后仍是 bootloader），
-    // 说明已 reboot 但**没有**切换成 fastbootd(18D1:4EE 0)。用于区分「重枚举未发生」与「进了 fastbootd」。
+    // 说明已 reboot 但**没有**切换成 fastbootd(18D1:4EE0)。用于区分「重枚举未发生」与「进了 fastbootd」。
     let mut came_back_as_orig = false;
-    while Instant::now() < deadline {
+    let mut hint_printed = false;
+    loop {
         // present_any：是否有任意 fastboot 候选出现；changed：是否出现"不同于原设备"的候选。
         let (present_any, changed) = if is_fb_target {
             // fastbootd 目标：轻量候选枚举（不打开设备），避免轮询滞后错过重枚举窗口。
@@ -519,36 +524,16 @@ fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<
         } else {
             saw_absent = true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    }
-    eprintln!("（超时：设备未以 Fastboot 模式重新出现）");
-    // 诊断：打印末次枚举到的候选 VID/PID，帮助区分「重枚举未发生」与「枚举路径未覆盖」。
-    let cands = FastbootClient::enumerate_candidates();
-    if cands.is_empty() {
-        eprintln!("[诊断] 末次枚举未找到任何已知 Fastboot 厂商的 USB 接口。");
-    } else {
-        eprintln!("[诊断] 末次枚举到的候选 VID/PID:");
-        for (v, p) in cands {
-            eprintln!("        {:04X}:{:04X}", v, p);
-        }
-    }
-    if is_fb_target {
-        if came_back_as_orig {
-            // 设备确实重启了（曾断开并重连），但重连后仍是原 bootloader PID，并未切到 fastbootd。
-            // 该场景下「掉进 Preloader」是误判：Preloader 是 VCOM(0E8D:2000)，与当前 bootloader
-            // PID(0E8D:201C) 不同。真实情况是本机 bootloader 不支持从 fastboot 协议直接切换至
-            // userspace fastbootd——只有 Android 侧 `adb reboot fastboot` 才能可靠进入。
+        // fastboot 目标：设备重启后未切换成 fastbootd（仍是原 bootloader PID）。提示一次后
+        // 继续无限等待——用户可在设备真正进入 fastbootd 或重连时自动识别并继续。
+        if is_fb_target && came_back_as_orig && !hint_printed {
+            hint_printed = true;
             eprintln!("设备已重启，但回到的是 bootloader(原 PID)，未进入 fastbootd(18D1:4EE0)。");
             eprintln!("本机 bootloader 不支持从 fastboot 协议直接切换至 userspace fastbootd；");
             eprintln!("若要进入 fastbootd，请先让设备进入 Android，再用 `adb reboot fastboot`。");
-        } else if winusb::is_debug() {
-            eprintln!("提示: 设备未以 fastbootd(18D1:4EE0) 模式重新出现。");
-            eprintln!("      若设备实际已在 fastbootd（如官方 fastboot 可见），请重试本命令；");
-            eprintln!("      若设备进了 Android 系统，请用 `adb reboot fastboot` 进入 fastbootd；");
-            eprintln!("      若设备掉了 Preloader/下载模式(VCOM)，请用 mtkclient / SP Flash Tool 操作。");
+            eprintln!("（继续等待——若设备已进入 fastbootd 或已重连，将自动识别并继续。）");
         }
-    } else if winusb::is_debug() {
-        eprintln!("提示: 设备可能已进系统或仍在启动，请稍候再试 `devices`。");
+        std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
 
@@ -561,18 +546,33 @@ fn flash_partition(
     start_total: Instant,
 ) -> Result<()> {
     let data = fs::read(image)?;
+    // 总字节数：sparse 镜像用展开后的原始大小，原始镜像用文件长度；进度条据此显示百分比/速度。
+    let total = compute_flash_total(&data);
+    let p = Progress::new(&format!("正在刷写 {partition}"), total);
     let start_cmd = Instant::now();
-    match fb.flash(partition, &data) {
+    match fb.flash(partition, &data, Some(p.counter())) {
         Ok(()) => {
+            p.finish();
             println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
             println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
             Ok(())
         }
         Err(e) => {
+            p.finish();
             eprintln!("FAILED (remote: '{e}')");
             eprintln!("fastboot: error: Command failed");
             process::exit(1);
         }
+    }
+}
+
+/// 计算刷写总字节数，用于进度条：
+/// - sparse 镜像 → 各 chunk 展开后的原始字节数之和（Raw 取数据长度，Fill/DontCare 取展开字节数）。
+/// - 原始镜像 → 文件长度。
+fn compute_flash_total(image_data: &[u8]) -> u64 {
+    match crate::sparse::SparseImage::parse(image_data) {
+        Ok(img) => img.expanded_size(),
+        Err(_) => image_data.len() as u64,
     }
 }
 
@@ -599,11 +599,13 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
     // 2) erase metadata / md_udc / cache（擦除类但由 -w 自行汇总失败，不当场退出）
     for p in ["metadata", "md_udc", "cache"] {
         let start = Instant::now();
+        let sp = Progress::spinner(&format!("正在擦除 {p}"));
         if let CmdOutcome::Fail =
             run_command(fb, &format!("erase:{p}"), start, start_total, false)?
         {
             failed = true;
         }
+        sp.finish();
     }
 
     if failed {
