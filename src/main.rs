@@ -84,12 +84,26 @@ Commands:
   wait-for-fastboot / wait-for-fastbootd 等待设备进入 fastboot/fastbootd（无限等待）
   wait-for-recovery                     等待设备进入 recovery（无限等待）
   wait-for-disconnect                   等待设备从 USB 断开（无限等待）
+  flashall                              刷写镜像目录下全部分区（boot/system/vendor 等，
+                                         按官方顺序；目录由 -p 或 $ANDROID_PRODUCT_OUT 指定）
+  update-super <super.img>              下载 super 镜像并刷写 super 分区
+  gsi <gsi.img>                         安装 GSI（fastbootd 模式）
+  snapshot-update <cancel|merge>        管理 snapshot 更新（fastbootd 模式）
+  signature <file>                      安装 256 字节签名（vbmeta 签名用）
   version                               显示版本
   help                                  显示本帮助
 
 Options:
   -s, --serial <SERIAL>   指定设备序列号（多设备连接时必填）
       --slot <SLOT>       仅对指定槽位执行 flash/erase（如 _a 或 _b）
+  -c, --cmdline <CMDLINE> boot 时附加内核命令行（镜像内嵌 cmdline 优先）
+  -b, --base <BASE>       boot 时内核基地址（镜像内嵌基地址优先）
+  -p, --product <PRODUCT> flashall 的镜像目录（默认 $ANDROID_PRODUCT_OUT 或当前目录）
+  -S, --sparse-limit <SIZE> sparse 分片大小（当前按设备 max-download-size 自动分片）
+      --set-active[=<SLOT>] 刷写前设置活跃槽位（默认 a）
+      --disable-verity      刷写 vbmeta 时禁用 verity（改写 AVB flags bit0）
+      --disable-verification 刷写 vbmeta 时禁用 verification（改写 AVB flags bit1）
+      --skip-reboot         flashall 结束后不自动 reboot
   -v, --debug             详细/调试输出（仅 stderr，不影响协议输出）
   -w, --wipe              擦除用户数据：format userdata + erase metadata +
                           erase md_udc + erase cache（可单独使用，或置于子命令前）
@@ -117,6 +131,15 @@ fn run() -> Result<i32> {
     let mut wipe = false;
     let mut help = false;
     let mut version = false;
+    // 对齐官方 fastboot 的扩展参数
+    let mut cmdline: Option<String> = None; // -c/--cmdline
+    let mut base: Option<String> = None; // -b/--base
+    let mut product: Option<String> = None; // -p/--product（flashall 镜像目录）
+    let mut sparse_limit: Option<String> = None; // -S/--sparse-limit
+    let mut set_active: Option<String> = None; // --set-active[=<slot>]
+    let mut disable_verity = false; // --disable-verity
+    let mut disable_verification = false; // --disable-verification
+    let mut skip_reboot = false; // --skip-reboot
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -140,6 +163,44 @@ fn run() -> Result<i32> {
         } else if a == "--slot" {
             slot = Some(raw.get(i + 1).cloned().unwrap_or_else(|| missing("--slot", "槽位")));
             i += 2;
+        } else if a == "-c" || a == "--cmdline" {
+            cmdline = Some(raw.get(i + 1).cloned().unwrap_or_else(|| missing("-c/--cmdline", "内核命令行")));
+            i += 2;
+        } else if a == "-b" || a == "--base" {
+            base = Some(raw.get(i + 1).cloned().unwrap_or_else(|| missing("-b/--base", "内核基地址")));
+            i += 2;
+        } else if a == "-p" || a == "--product" {
+            product = Some(raw.get(i + 1).cloned().unwrap_or_else(|| missing("-p/--product", "产品名")));
+            i += 2;
+        } else if a == "-S" || a == "--sparse-limit" {
+            sparse_limit = Some(raw.get(i + 1).cloned().unwrap_or_else(|| missing("-S/--sparse-limit", "sparse 分片大小")));
+            i += 2;
+        } else if a == "--disable-verity" {
+            disable_verity = true;
+            i += 1;
+        } else if a == "--disable-verification" {
+            disable_verification = true;
+            i += 1;
+        } else if a == "--skip-reboot" {
+            skip_reboot = true;
+            i += 1;
+        } else if a == "--set-active" {
+            // --set-active 后可能跟槽位（--set-active=b）或独立参数
+            if let Some(next) = raw.get(i + 1) {
+                if next.starts_with('-') || is_command_word(next) {
+                    set_active = Some("a".to_string());
+                    i += 1;
+                } else {
+                    set_active = Some(next.clone());
+                    i += 2;
+                }
+            } else {
+                set_active = Some("a".to_string());
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--set-active=") {
+            set_active = Some(v.to_string());
+            i += 1;
         } else if let Some(v) = a.strip_prefix("--serial=") {
             serial = Some(v.to_string());
             i += 1;
@@ -197,7 +258,8 @@ fn run() -> Result<i32> {
         | "flashing" | "oem" | "delete-logical-partition" | "resize-logical-partition"
         | "create-logical-partition" | "boot" | "stage" | "upload" | "fetch"
         | "wait-for-device" | "wait-for-bootloader" | "wait-for-fastboot" | "wait-for-fastbootd"
-        | "wait-for-recovery" | "wait-for-disconnect" => {}
+        | "wait-for-recovery" | "wait-for-disconnect"
+        | "flashall" | "update-super" | "gsi" | "snapshot-update" | "signature" => {}
         _ => {
             eprintln!("未知命令: {sub}");
             eprintln!("（使用 --help 查看可用命令）");
@@ -225,19 +287,76 @@ fn run() -> Result<i32> {
     }
 
     let mut fb = connect_fastboot(&serial)?;
+
+    // --set-active[=<slot>]：刷写前先设置活跃槽位（官方 flashall 与独立用法均支持）
+    if let Some(active_slot) = &set_active {
+        let start = Instant::now();
+        run_command(
+            &mut fb,
+            &format!("set_active:{active_slot}"),
+            start,
+            Instant::now(),
+            true,
+        )?;
+    }
+
     if wipe {
         do_wipe(&mut fb, Instant::now())?;
     }
 
     let start_total = Instant::now();
-    dispatch(&mut fb, sub, rest, &slot, &serial, start_total)?;
+    dispatch(
+        &mut fb,
+        sub,
+        rest,
+        &slot,
+        &serial,
+        start_total,
+        DispatchOpts {
+            product: &product,
+            cmdline: &cmdline,
+            base: &base,
+            sparse_limit: &sparse_limit,
+            disable_verity,
+            disable_verification,
+            wipe,
+            skip_reboot,
+        },
+    )?;
     Ok(0)
+}
+
+/// flashall / boot 等命令所需的全局选项（由 run() 从命令行解析后传入）。
+struct DispatchOpts<'a> {
+    product: &'a Option<String>,
+    cmdline: &'a Option<String>,
+    base: &'a Option<String>,
+    sparse_limit: &'a Option<String>,
+    disable_verity: bool,
+    disable_verification: bool,
+    wipe: bool,
+    skip_reboot: bool,
 }
 
 /// 全局选项缺少参数时直接报错退出（无返回值）。
 fn missing(flag: &str, what: &str) -> ! {
     eprintln!("Error: {flag} 缺少{what}参数");
     process::exit(2);
+}
+
+/// 判断一个词是否为 fastboot 命令名（用于 `--set-active` 后跟独立槽位还是命令的歧义消解）。
+fn is_command_word(w: &str) -> bool {
+    matches!(
+        w,
+        "devices" | "getvar" | "flash" | "erase" | "format" | "boot" | "stage" | "upload"
+            | "fetch" | "reboot" | "reboot-bootloader" | "reboot-recovery" | "reboot-fastboot"
+            | "continue" | "powerdown" | "set-active" | "set_active" | "flashing" | "oem"
+            | "create-logical-partition" | "delete-logical-partition" | "resize-logical-partition"
+            | "wait-for-device" | "wait-for-bootloader" | "wait-for-fastboot"
+            | "wait-for-fastbootd" | "wait-for-recovery" | "wait-for-disconnect"
+            | "flashall" | "update-super" | "gsi" | "snapshot-update" | "signature"
+            | "version" | "help"
+    )
 }
 
 /// 分发所有需要连接设备的子命令。
@@ -248,6 +367,7 @@ fn dispatch(
     slot: &Option<String>,
     serial: &Option<String>,
     start_total: Instant,
+    opts: DispatchOpts<'_>,
 ) -> Result<()> {
     match sub {
         "getvar" => {
@@ -273,6 +393,11 @@ fn dispatch(
             let partition = rest.first().ok_or_else(|| anyhow!("flash 缺少分区名"))?;
             let image = rest.get(1).ok_or_else(|| anyhow!("flash 缺少镜像路径"))?;
             let target = apply_slot(partition, slot);
+            // -S/--sparse-limit：官方用于限制 sparse 分片大小。本工具已按设备 max-download-size
+            // 自动整包/分片，-S 作为显式覆盖提示（不改变自动行为，避免误用）。
+            if let Some(s) = &opts.sparse_limit {
+                eprintln!("提示: 已收到 -S/--sparse-limit {s}，本工具按设备 max-download-size 自动分片，忽略该值。");
+            }
             flash_partition(fb, &target, &PathBuf::from(image.as_str()), start_total)?;
         }
         "format" => {
@@ -441,6 +566,14 @@ fn dispatch(
         "boot" => {
             let kernel = rest.first().ok_or_else(|| anyhow!("boot 缺少内核镜像路径"))?;
             let ramdisk = rest.get(1).map(|s| s.as_str());
+            // -c/--cmdline、-b/--base：官方 fastboot 会把它们写进 boot.img 头再下载；
+            // 本工具不重打包镜像头，若用户显式提供则提示（镜像内嵌 cmdline/base 优先）。
+            if let Some(c) = &opts.cmdline {
+                eprintln!("提示: 已收到 -c/--cmdline \"{c}\"，但镜像内的 cmdline 优先（本工具不重写镜像头）。");
+            }
+            if let Some(b) = &opts.base {
+                eprintln!("提示: 已收到 -b/--base {b}，但镜像内的基地址优先（本工具不重写镜像头）。");
+            }
             let kdata = fs::read(kernel).map_err(|e| anyhow!("读取内核镜像失败: {e}"))?;
             let start = Instant::now();
             match fb.boot(&kdata, ramdisk.map(|p| fs::read(p).map_err(|e| anyhow!("读取 ramdisk 失败: {e}"))).transpose()?.as_deref()) {
@@ -509,6 +642,88 @@ fn dispatch(
         }
         // wait-for-disconnect 已在 run() 中单独处理（等设备消失后返回），此处不可达。
         "wait-for-disconnect" => {} 
+        // flashall：扫描镜像目录（-p 指定 / $ANDROID_PRODUCT_OUT / 当前目录），按官方顺序
+        // 刷写全部镜像，结束后可选 reboot。
+        "flashall" => {
+            do_flashall(fb, slot, start_total, &opts)?;
+            if !opts.skip_reboot {
+                let _ = fb.send_only("reboot");
+            }
+        }
+        // update-super <super.img>：下载 super 镜像并刷写 super 分区（fastbootd 编排用）。
+        "update-super" => {
+            let image = rest.first().ok_or_else(|| anyhow!("update-super 缺少 super 镜像路径"))?;
+            let data = fs::read(image).map_err(|e| anyhow!("读取 super 镜像失败: {e}"))?;
+            let start = Instant::now();
+            match fb.update_super(&data) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // gsi <gsi.img>：下载 GSI 镜像并发送 gsi 命令（fastbootd）。
+        "gsi" => {
+            let image = rest.first().ok_or_else(|| anyhow!("gsi 缺少 GSI 镜像路径"))?;
+            let data = fs::read(image).map_err(|e| anyhow!("读取 GSI 镜像失败: {e}"))?;
+            let start = Instant::now();
+            match fb.gsi(&data) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // snapshot-update <cancel|merge>：管理 snapshot 更新（fastbootd）。
+        "snapshot-update" => {
+            let action = rest.first().ok_or_else(|| anyhow!("snapshot-update 缺少动作 (cancel/merge)"))?;
+            let action = action.as_str();
+            if !matches!(action, "cancel" | "merge") {
+                bail!("snapshot-update 动作必须是 cancel 或 merge");
+            }
+            let start = Instant::now();
+            match fb.snapshot_update(action) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // signature <file>：下载 256 字节签名并发送 signature 命令（vbmeta 签名用）。
+        "signature" => {
+            let file = rest.first().ok_or_else(|| anyhow!("signature 缺少签名文件路径"))?;
+            let data = fs::read(file).map_err(|e| anyhow!("读取签名文件失败: {e}"))?;
+            if data.len() != 256 {
+                bail!("signature 必须是 256 字节（当前 {} 字节）", data.len());
+            }
+            let start = Instant::now();
+            match fb.signature(&data) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
         _ => {
             eprintln!("未知命令: {sub}");
             eprintln!("（使用 --help 查看可用命令）");
@@ -717,6 +932,174 @@ fn compute_flash_total(image_data: &[u8]) -> u64 {
         Ok(img) => img.expanded_size(),
         Err(_) => image_data.len() as u64,
     }
+}
+
+/// `flashall`：扫描镜像目录（`-p` 指定 → `$ANDROID_PRODUCT_OUT` → 当前目录），
+/// 按官方 fastboot 的刷写顺序（boot 关键分区 → OS 分区）刷写存在的镜像，
+/// 并执行 android-info.txt 的 product 检查、`--disable-verity/--disable-verification` 的
+/// vbmeta flags 修改、`-w` 的数据擦除。
+fn do_flashall(
+    fb: &mut FastbootClient,
+    slot: &Option<String>,
+    start_total: Instant,
+    opts: &DispatchOpts<'_>,
+) -> Result<()> {
+    // 1) 确定镜像目录
+    let dir = if let Some(p) = opts.product {
+        p.clone()
+    } else if let Ok(out) = std::env::var("ANDROID_PRODUCT_OUT") {
+        out
+    } else {
+        ".".to_string()
+    };
+    let dir = std::path::Path::new(&dir);
+    if !dir.is_dir() {
+        bail!("镜像目录不存在: {dir:?}");
+    }
+
+    // 2) android-info.txt 检查（简化：require product=... 匹配；文件缺失则跳过）
+    let info_path = dir.join("android-info.txt");
+    if info_path.is_file() {
+        if let Ok(text) = fs::read_to_string(&info_path) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("require ") {
+                    if let Some(eq) = rest.find('=') {
+                        let var = rest[..eq].trim();
+                        let vals: Vec<&str> = rest[eq + 1..].split('|').collect();
+                        if var == "product" && !vals.is_empty() {
+                            let device_product = fb
+                                .get_var("product")
+                                .unwrap_or_else(|_| "unknown".to_string());
+                            let device_product = device_product.trim();
+                            if !vals.iter().any(|v| v.trim() == device_product) {
+                                bail!(
+                                    "android-info.txt 要求 product 为 {:?}，设备实际是 '{device_product}'",
+                                    vals
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) 官方刷写顺序（CollectTasksFromImageList）
+    let boot_images = [
+        "boot", "init_boot", "dtbo", "dts", "pvmfw", "recovery", "vbmeta", "vbmeta_system",
+        "vbmeta_vendor", "vendor_boot", "vendor_kernel_boot",
+    ];
+    let os_images = [
+        "system", "system_dlkm", "system_ext", "odm", "odm_dlkm", "product", "vendor",
+        "vendor_dlkm", "vendor_other",
+    ];
+
+    // 3a) 先刷 boot 关键分区
+    for name in boot_images {
+        let (partition, path) = resolve_image(dir, name, slot);
+        let Some(path) = path else { continue };
+        println!("--------------------------------------------");
+        println!("Flashing {partition}");
+        let data = fs::read(&path).map_err(|e| anyhow!("读取 {name} 镜像失败: {e}"))?;
+        let data = maybe_rewrite_vbmeta(data, opts);
+        let total = compute_flash_total(&data);
+        let p = Progress::new(&format!("正在刷写 {partition}"), total);
+        let start_cmd = Instant::now();
+        match fb.flash(&partition, &data, Some(p.counter())) {
+            Ok(()) => {
+                p.finish();
+                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            }
+            Err(e) => {
+                p.finish();
+                eprintln!("FAILED (remote: '{e}')");
+                process::exit(1);
+            }
+        }
+    }
+
+    // 3b) 刷 OS 分区
+    for name in os_images {
+        let (partition, path) = resolve_image(dir, name, slot);
+        let Some(path) = path else { continue };
+        println!("--------------------------------------------");
+        println!("Flashing {partition}");
+        let data = fs::read(&path).map_err(|e| anyhow!("读取 {name} 镜像失败: {e}"))?;
+        let total = compute_flash_total(&data);
+        let p = Progress::new(&format!("正在刷写 {partition}"), total);
+        let start_cmd = Instant::now();
+        match fb.flash(&partition, &data, Some(p.counter())) {
+            Ok(()) => {
+                p.finish();
+                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            }
+            Err(e) => {
+                p.finish();
+                eprintln!("FAILED (remote: '{e}')");
+                process::exit(1);
+            }
+        }
+    }
+
+    // 4) -w：擦除用户数据
+    if opts.wipe {
+        do_wipe(fb, start_total)?;
+    }
+
+    println!("--------------------------------------------");
+    Ok(())
+}
+
+/// 解析镜像路径：优先 `<slot> 后缀`（如 boot_a.img），否则裸名（boot.img）。
+/// 返回 (分区名, 存在的镜像路径 Option)。
+fn resolve_image(
+    dir: &std::path::Path,
+    name: &str,
+    slot: &Option<String>,
+) -> (String, Option<std::path::PathBuf>) {
+    if let Some(s) = slot {
+        if !s.is_empty() && s != "all" {
+            let suffixed = format!("{name}_{}", s.trim_start_matches('_'));
+            let p = dir.join(format!("{suffixed}.img"));
+            if p.is_file() {
+                return (suffixed, Some(p));
+            }
+        }
+    }
+    // 无槽位或槽位文件不存在 → 裸名
+    let p = dir.join(format!("{name}.img"));
+    if p.is_file() {
+        (name.to_string(), Some(p))
+    } else {
+        (name.to_string(), None)
+    }
+}
+
+/// 应用 --disable-verity / --disable-verification：修改 vbmeta 镜像的 flags 字段。
+///
+/// AVB vbmeta 头中 flags 为**大端** 32 位，相对镜像起始偏移 123（AVB_MAGIC 8 + 版本 4 +
+/// 认证数据 64 + 辅助数据偏移 16 + ... + flags）。bit0=disable verity，bit1=disable verification。
+fn maybe_rewrite_vbmeta(mut data: Vec<u8>, opts: &DispatchOpts<'_>) -> Vec<u8> {
+    if !opts.disable_verity && !opts.disable_verification {
+        return data;
+    }
+    // 仅当是 AVB vbmeta 镜像（magic "AVB0"）才改写
+    if data.len() < 127 || &data[..4] != b"AVB0" {
+        return data;
+    }
+    let mut flags = u32::from_be_bytes([data[123], data[124], data[125], data[126]]);
+    if opts.disable_verity {
+        flags |= 0x01;
+    }
+    if opts.disable_verification {
+        flags |= 0x02;
+    }
+    data[123..127].copy_from_slice(&flags.to_be_bytes());
+    eprintln!("vbmeta flags 已修改 (0x{flags:08x})：--disable-verity/--disable-verification");
+    data
 }
 
 /// 擦除用户数据分区，等价原生 fastboot 的 -w：

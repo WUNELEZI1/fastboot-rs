@@ -1309,6 +1309,52 @@ impl WinUsbFastbootClient {
         self.run_cmd_check(&format!("create-logical-partition:{partition}:{aligned}"))
     }
 
+    /// 更新 super 分区（`update-super`）。下载 super 镜像到 buffer 后刷写 `super` 分区。
+    ///
+    /// 官方实现（UpdateSuperTask）：生成 super 镜像后 `download` + `flash:<super>`；
+    /// retrofit 设备（super 分区名非 "super"）先发 `oem allow-flash-super`。
+    pub fn update_super(&mut self, data: &[u8]) -> Result<()> {
+        // retrofit 设备（super 分区名非 "super"）需先授权
+        if let Ok(name) = self.get_var("super-partition-name") {
+            let name = name.trim();
+            if !name.is_empty() && name != "super" {
+                let _ = self.run_cmd_check("oem allow-flash-super");
+            }
+        }
+        self.flash("super", data, None)
+    }
+
+    /// 安装 GSI（`gsi <file>`，fastbootd 模式）。下载 GSI 镜像到 buffer 后发送 `gsi` 命令。
+    pub fn gsi(&mut self, data: &[u8]) -> Result<()> {
+        self.download(data, None)?;
+        self.run_cmd_check("gsi")
+    }
+
+    /// 执行 snapshot-update 操作（`cancel` / `merge`，fastbootd 模式）。
+    /// 发送 `snapshot-update <action>` 原始命令（官方 `SnapshotUpdateCommand`）。
+    pub fn snapshot_update(&mut self, action: &str) -> Result<()> {
+        let cmd = format!("snapshot-update {action}");
+        self.send_data(cmd.as_bytes())?;
+        // 读取响应（INFO/OKAY/FAIL 终结）
+        loop {
+            let resp = self.read_raw()?;
+            match Self::parse_resp(&resp)? {
+                FastbootResponse::Info(t) => eprintln!("(bootloader) {t}"),
+                FastbootResponse::Text(t) => eprintln!("{t}"),
+                FastbootResponse::Okay(_) => return Ok(()),
+                FastbootResponse::Fail(reason) => bail!("{cmd} 失败: {reason}"),
+                _ => bail!("{cmd} 响应异常"),
+            }
+        }
+    }
+
+    /// 安装签名（`signature <file>`）。下载 256 字节签名到 buffer 后发送 `signature` 命令
+    /// （官方：`fb->Download("signature", data)` + `fb->RawCommand("signature")`）。
+    pub fn signature(&mut self, data: &[u8]) -> Result<()> {
+        self.download(data, None)?;
+        self.run_cmd_check("signature")
+    }
+
     /// 格式化分区
     pub fn format_partition(&mut self, partition: &str, fs_type: Option<&str>) -> Result<()> {
         let size_str = self.get_var(&format!("partition-size:{partition}"))?;
