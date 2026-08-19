@@ -1229,14 +1229,14 @@ impl WinUsbFastbootClient {
         match fstype.as_str() {
             "ext4" | "ext3" | "ext2" => {
                 debug!("文件系统: {} (分区: '{}', 大小: {} 字节)", fstype, partition, size);
-                let image = crate::ext4::create_minimal_ext4(size);
-                self.flash(partition, &image, None)?;
+                let prefix = crate::ext4::create_minimal_ext4(size);
+                self.flash_sparse_from_prefix(partition, &prefix, size)?;
                 debug!("分区 '{}' 已格式化为 {}", partition, fstype);
             }
             "f2fs" => {
                 debug!("文件系统: f2fs (分区: '{}', 大小: {} 字节)", partition, size);
-                let image = crate::f2fs::create_minimal_f2fs(size);
-                self.flash(partition, &image, None)?;
+                let prefix = crate::f2fs::create_minimal_f2fs(size);
+                self.flash_sparse_from_prefix(partition, &prefix, size)?;
                 debug!("分区 '{}' 已格式化为 f2fs", partition);
             }
             "raw" => {
@@ -1261,6 +1261,25 @@ impl WinUsbFastbootClient {
     }
 
     // ==================== sparse / 逻辑分区 辅助 ====================
+
+    /// 用「文件系统结构前缀 + 其余全零」封装成覆盖整个分区的 sparse 后刷写。
+    ///
+    /// format 场景使用：结构前缀只占结构区内存（ext4 ~80KB / f2fs ~16MB），剩余区域以
+    /// sparse `DONT_CARE` 表示（刷写时以零推进写入偏移），避免为整块分区分配内存导致 OOM。
+    fn flash_sparse_from_prefix(
+        &mut self,
+        partition: &str,
+        prefix: &[u8],
+        partition_size: u64,
+    ) -> Result<()> {
+        let mut sparse = Vec::new();
+        crate::sparse::SparseImage::write_partition_sparse(prefix, 4096, partition_size, &mut sparse)?;
+        let block = self.safe_block_size();
+        match crate::sparse::SparseImage::parse(&sparse) {
+            Ok(img) => self.flash_sparse(partition, &img, block, None),
+            Err(e) => bail!("生成的 sparse 镜像解析失败: {e}"),
+        }
+    }
 
     /// 原始（非 sparse）镜像：按安全块大小分段 download+flash。
     fn flash_raw(

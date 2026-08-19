@@ -291,6 +291,86 @@ impl<'a> SparseImage<'a> {
         out.extend_from_slice(&crc.finalize().to_le_bytes());
         Ok(())
     }
+
+    /// 把「结构前缀 + 其余全零」编码为覆盖整个分区的 sparse，追加写入 `out`。
+    ///
+    /// 与 [`Self::write`] 的区别：`prefix` 只含文件系统/布局的结构块（占用**结构区**大小的内存，
+    /// 而非整个分区），`prefix` 之后一直到 `total_size` 的块一律按全零 `DONT_CARE` 处理。
+    /// 这样 format 等场景无需在内存中展开整块分区镜像，同时生成的 sparse `expanded_size()`
+    /// 恰为 `total_size`，刷写时可对 DONT_CARE 区域以零推进写入偏移。
+    ///
+    /// 要求：`prefix.len()` 必须是 `block_size` 的整数倍，且 `total_size >= prefix.len()`。
+    /// 生成的 sparse 自带正确 CRC-32 chunk（覆盖整个分区展开后的数据）。
+    pub fn write_partition_sparse(
+        prefix: &[u8],
+        block_size: u32,
+        total_size: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SparseError> {
+        let bs = block_size as usize;
+        if block_size == 0 || !block_size.is_power_of_two() || bs % 4 != 0 {
+            return Err(SparseError::BadBlockSize(block_size));
+        }
+        if prefix.len() % bs != 0 {
+            return Err(SparseError::BadHeader);
+        }
+        let prefix_blocks = (prefix.len() / bs) as u32;
+        let total_blocks = (total_size.div_ceil(block_size as u64)) as u32;
+        if prefix_blocks > total_blocks {
+            return Err(SparseError::BadHeader);
+        }
+        let zero_blocks = total_blocks - prefix_blocks;
+
+        // ---- 文件头 ----
+        // chunk 数 = prefix 内每块 1 个（含 DONT_CARE/FILL/RAW）+ 剩余零合并 1 个（若 >0）+ 末尾 CRC32
+        let total_chunks = prefix_blocks + if zero_blocks > 0 { 1 } else { 0 } + 1;
+        out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&FILE_HDR_SIZE.to_le_bytes());
+        out.extend_from_slice(&CHUNK_HDR_SIZE.to_le_bytes());
+        out.extend_from_slice(&block_size.to_le_bytes());
+        out.extend_from_slice(&total_blocks.to_le_bytes());
+        out.extend_from_slice(&total_chunks.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // image checksum (unused)
+
+        let mut crc = Crc32::new();
+        let mut fbuf = [0u8; 4096];
+
+        // prefix 内逐块分类写出
+        for bi in 0..prefix_blocks as usize {
+            let block = &prefix[bi * bs..bi * bs + bs];
+            match classify(block) {
+                Class::Zero => {
+                    write_chunk_header(out, CHUNK_DONT_CARE, 1, 0);
+                    feed_repeated(&mut crc, &[], bs as u64);
+                }
+                Class::Fill(value) => {
+                    write_chunk_header(out, CHUNK_FILL, 1, 4);
+                    out.extend_from_slice(&value.to_le_bytes());
+                    fill_buf(&mut fbuf, value);
+                    feed_repeated(&mut crc, &fbuf, bs as u64);
+                }
+                Class::Raw => {
+                    write_chunk_header(out, CHUNK_RAW, 1, bs as u32);
+                    out.extend_from_slice(block);
+                    crc.feed(block);
+                }
+            }
+        }
+
+        // 剩余全零区域：合并为一个 DONT_CARE（覆盖 zero_blocks 个块）
+        if zero_blocks > 0 {
+            let bytes = zero_blocks as u64 * block_size as u64;
+            write_chunk_header(out, CHUNK_DONT_CARE, zero_blocks, 0);
+            feed_repeated(&mut crc, &[], bytes);
+        }
+
+        // ---- 末尾 CRC32 chunk ----
+        write_chunk_header(out, CHUNK_CRC32, 0, 4);
+        out.extend_from_slice(&crc.finalize().to_le_bytes());
+        Ok(())
+    }
 }
 
 // ==================== 内部辅助 ====================

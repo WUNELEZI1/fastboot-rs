@@ -31,7 +31,15 @@ const FILE_TYPE_DIR: u8 = 2;
 /// 默认卷标
 const VOLUME_LABEL: &[u8] = b"fastboot-rs";
 
-/// 生成最小 ext4 文件系统镜像
+/// 生成最小 ext4 文件系统的**结构前缀**（superblock / GDT / bitmap / inode table / 根目录数据块）。
+///
+/// 该实现只分配「结构区」大小的内存（`(data_block_start+1)` 个块，约 80KB），**不**为整个分区分配
+/// `partition_size` 的内存——这是 format 大分区（如 userdata 可达上百 GB）时的关键约束：否则
+/// `vec![0u8; partition_size]` 会因分配整块分区镜像而 OOM / 极慢。
+///
+/// 返回的 `Vec<u8>` 为结构前缀，`prefix.len()` 为 `BLOCK_SIZE` 的整数倍；剩余到 `partition_size`
+/// 的区域全为零。调用方应通过 [`crate::sparse::SparseImage::write_partition_sparse`] 把它封装成
+/// 覆盖整个分区的 sparse 后再刷写。
 ///
 /// `partition_size`: 分区大小（字节），必须 >= 16MB
 pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
@@ -49,7 +57,9 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     let data_block_start = 1 + 1 + 1 + inode_table_blocks as u32; // block bitmap + inode bitmap + inode table
     let used_blocks = data_block_start + 1; // +1 for root dir data block
 
-    let mut image = vec![0u8; partition_size as usize];
+    // 只分配结构区（到根目录数据块末尾），避免为整个分区分配内存
+    let structure_len = (used_blocks as u64 * BLOCK_SIZE) as usize;
+    let mut image = vec![0u8; structure_len];
 
     // ==================== Superblock (偏移 1024 字节) ====================
     let sb = &mut image[1024..2048];
@@ -352,8 +362,10 @@ mod tests {
 
     #[test]
     fn test_create_minimal_ext4_128mb() {
-        let image = create_minimal_ext4(128 * 1024 * 1024);
-        assert_eq!(image.len(), 128 * 1024 * 1024);
+        let partition_size = 128 * 1024 * 1024u64;
+        let image = create_minimal_ext4(partition_size);
+        // 现在返回结构前缀（data_block_start=19 + 根目录块 1 = 20 块），而非整块分区镜像
+        assert_eq!(image.len(), 20 * 4096);
 
         // 验证 superblock magic
         let magic = u16::from_le_bytes([image[1024 + 0x38], image[1024 + 0x39]]);
@@ -378,7 +390,7 @@ mod tests {
         assert_eq!(i_mode, 0x41ED);
 
         // 验证根目录数据块位置
-        // 128MB: inode_table_blocks = (256 * 256 + 4095) / 4096 = 16
+        // inode_table_blocks = (256 * 256 + 4095) / 4096 = 16
         // data_block_start = 1 + 1 + 1 + 16 = 19
         // 验证 inode 指向正确的数据块
         let i_block0 = u32::from_le_bytes([
@@ -402,6 +414,14 @@ mod tests {
         assert_eq!(image[dir_block_start + 6], 1); // name_len = 1
         // name 在 offset 8 (inode 4 + rec_len 2 + name_len 1 + file_type 1)
         assert_eq!(image[dir_block_start + 8], b'.'); // name = "."
+
+        // 用 write_partition_sparse 封装为覆盖整个分区的 sparse：expanded_size 应为分区大小
+        let mut sparse = Vec::new();
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, partition_size, &mut sparse)
+            .unwrap();
+        let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
+        assert_eq!(img.expanded_size(), partition_size);
+        img.verify_crc().unwrap(); // CRC 自洽
     }
 
     #[test]

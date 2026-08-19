@@ -157,7 +157,12 @@ pub fn create_minimal_f2fs(partition_size: u64) -> Vec<u8> {
     let node_ino: u32 = 1;
     let meta_ino: u32 = 2;
 
-    let mut image = vec![0u8; partition_size as usize];
+    // 只分配「结构区」大小的内存（superblock/checkpoint/SIT/NAT/SSA + 主区域根 inode/目录数据块，
+    // 最远到 main_blkaddr + ROOT_DATA_BLOCK_OFFSET），避免为整个分区分配内存——format 大分区
+    // （如 userdata 上百 GB）若 `vec![0u8; partition_size]` 会 OOM。剩余区域全为零，由调用方用
+    // sparse 的 DONT_CARE 表示。
+    let structure_len = ((main_blkaddr + ROOT_DATA_BLOCK_OFFSET + 1) as u64 * BLOCK_SIZE as u64) as usize;
+    let mut image = vec![0u8; structure_len];
 
     // ==================== Superblock (块 0 和 1) ====================
     write_superblock(
@@ -568,8 +573,11 @@ mod tests {
 
     #[test]
     fn test_create_minimal_f2fs_128mb() {
-        let image = create_minimal_f2fs(128 * 1024 * 1024);
-        assert_eq!(image.len(), 128 * 1024 * 1024);
+        let partition_size = 128 * 1024 * 1024u64;
+        let image = create_minimal_f2fs(partition_size);
+        // 现在返回结构前缀（superblock/CP/SIT/NAT/SSA + 主区域根 inode/目录数据块），
+        // 长度 = (main_blkaddr=4096 + ROOT_DATA_BLOCK_OFFSET=1 + 1) * 4096，不依赖分区大小
+        assert_eq!(image.len(), 4098 * 4096);
 
         // 验证 superblock magic
         let magic = u32::from_le_bytes([
@@ -642,6 +650,14 @@ mod tests {
         assert_eq!(entry1_ino, 3);
         assert_eq!(image[root_data_offset + DENTRY_FILENAME + 8], b'.');
         assert_eq!(image[root_data_offset + DENTRY_FILENAME + 9], b'.');
+
+        // 用 write_partition_sparse 封装为覆盖整个分区的 sparse：expanded_size 应为分区大小
+        let mut sparse = Vec::new();
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, partition_size, &mut sparse)
+            .unwrap();
+        let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
+        assert_eq!(img.expanded_size(), partition_size);
+        img.verify_crc().unwrap(); // CRC 自洽
     }
 
     #[test]
