@@ -1228,6 +1228,87 @@ impl WinUsbFastbootClient {
         self.run_cmd_check(&format!("erase:{partition}"))
     }
 
+    /// 把数据下载到设备 buffer（不刷写，用于 `stage`/`boot` 等）。发送 `download:<size>` 后
+    /// 逐块发送数据，最后等待设备 OKAY 确认接收完整。
+    pub fn download(&mut self, data: &[u8], progress: Option<Arc<AtomicU64>>) -> Result<()> {
+        let block = self.safe_block_size();
+        self.max_out = block;
+        let mut dl = self.start_download(data.len() as u32, progress)?;
+        dl.send_all(data)?;
+        dl.finish()?;
+        Ok(())
+    }
+
+    /// 读取设备返回的 `size` 字节原始数据（`upload` 回读用）。
+    ///
+    /// 协议：host 发 `upload:<part>` 后，设备先回 `DATA<size>`，随后发送 `size` 字节分区内容，
+    /// 最后 `OKAY`。本函数在收到 `DATA<size>` 后分块读取原始字节，返回完整数据（不含 OKAY）。
+    pub fn read_data(&mut self, size: u32) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(size as usize);
+        let mut remaining = size;
+        while remaining > 0 {
+            let resp = self.read_raw()?;
+            // DATA 响应后紧跟着原始字节；读满 min(buf, remaining) 即可
+            let take = resp.len().min(remaining as usize);
+            if take > 0 {
+                out.extend_from_slice(&resp[..take]);
+                remaining -= take as u32;
+            }
+            if remaining == 0 {
+                break;
+            }
+            // 一次 read 可能只返回部分数据，继续读
+            if take == 0 {
+                // 无数据且未满：继续等（设备分块发送）
+                continue;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 读取分区内容（`upload`/`fetch` 命令）。发送 `upload:<partition>`，解析 DATA 长度后回读
+    /// 分区字节流，返回数据。
+    pub fn upload(&mut self, partition: &str) -> Result<Vec<u8>> {
+        self.send_data(format!("upload:{partition}").as_bytes())?;
+        let size = loop {
+            let resp = self.read_raw()?;
+            match Self::parse_resp(&resp)? {
+                FastbootResponse::Data(sz) => break sz,
+                FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
+                FastbootResponse::Okay(_) => bail!("upload 未返回 DATA"),
+                FastbootResponse::Fail(reason) => bail!("upload:{partition} 失败: {reason}"),
+            }
+        };
+        self.read_data(size)
+    }
+
+    /// 下载内核（及可选 ramdisk）到设备 buffer 后发送 `boot` 命令，不刷写分区。
+    pub fn boot(&mut self, kernel: &[u8], ramdisk: Option<&[u8]>) -> Result<()> {
+        self.download(kernel, None)?;
+        if let Some(rd) = ramdisk {
+            self.download(rd, None)?;
+        }
+        self.run_cmd_check("boot")
+    }
+
+    /// 创建动态分区（super 内逻辑分区）。size 向上对齐到设备 `erase-block-size`（与官方
+    /// fastboot 一致），发送 `create-logical-partition:<partition>:<size>`。
+    pub fn create_logical_partition(&mut self, partition: &str, size: u64) -> Result<()> {
+        // 向上对齐到 erase-block-size（若设备提供）
+        let aligned = match self.get_var("erase-block-size") {
+            Ok(s) => {
+                let eb = Self::parse_size(&s).unwrap_or(1);
+                if eb > 1 {
+                    size.div_ceil(eb) * eb
+                } else {
+                    size
+                }
+            }
+            Err(_) => size,
+        };
+        self.run_cmd_check(&format!("create-logical-partition:{partition}:{aligned}"))
+    }
+
     /// 格式化分区
     pub fn format_partition(&mut self, partition: &str, fs_type: Option<&str>) -> Result<()> {
         let size_str = self.get_var(&format!("partition-size:{partition}"))?;

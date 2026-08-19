@@ -59,6 +59,10 @@ Commands:
   flash <partition> <image>             刷写分区（支持 sparse 镜像）
   erase <partition>                     擦除分区
   format <partition> [<fs-type>]        格式化分区（生成最小 ext4/f2fs 镜像）
+  boot <kernel> [<ramdisk>]             下载内核到设备 buffer 并启动（不刷写）
+  stage <file>                          把文件下载到设备 buffer（不刷写/不启动）
+  upload <partition> [<file>]           读取分区内容到本地文件（默认 <partition>.img）
+  fetch <partition> [<file>]            upload 的别名
   reboot [<mode>]                       重启（mode: bootloader/recovery/fastboot/fastbootd）
   reboot-bootloader                     重启到 bootloader
   reboot-recovery                       重启到 recovery
@@ -70,9 +74,16 @@ Commands:
                                          action: unlock | lock | unlock_critical |
                                                 lock_critical | get_unlock_ability
   oem <cmd>                             发送 OEM 命令
+  create-logical-partition <part> <size> 创建动态分区（super 内逻辑分区，size 对齐
+                                         erase-block-size）
   delete-logical-partition <partition>  删除动态分区（super 内逻辑分区）
   resize-logical-partition <partition> <size>
                                         调整动态分区大小（size 支持 0x 十六进制）
+  wait-for-device                       等待 Fastboot 设备在线（无限等待）
+  wait-for-bootloader                   等待设备进入 bootloader（无限等待）
+  wait-for-fastboot / wait-for-fastbootd 等待设备进入 fastboot/fastbootd（无限等待）
+  wait-for-recovery                     等待设备进入 recovery（无限等待）
+  wait-for-disconnect                   等待设备从 USB 断开（无限等待）
   version                               显示版本
   help                                  显示本帮助
 
@@ -183,7 +194,10 @@ fn run() -> Result<i32> {
     match sub.as_str() {
         "getvar" | "flash" | "erase" | "format" | "reboot" | "reboot-bootloader"
         | "reboot-recovery" | "reboot-fastboot" | "continue" | "powerdown" | "set-active" | "set_active"
-        | "flashing" | "oem" | "delete-logical-partition" | "resize-logical-partition" => {}
+        | "flashing" | "oem" | "delete-logical-partition" | "resize-logical-partition"
+        | "create-logical-partition" | "boot" | "stage" | "upload" | "fetch"
+        | "wait-for-device" | "wait-for-bootloader" | "wait-for-fastboot" | "wait-for-fastbootd"
+        | "wait-for-recovery" | "wait-for-disconnect" => {}
         _ => {
             eprintln!("未知命令: {sub}");
             eprintln!("（使用 --help 查看可用命令）");
@@ -192,6 +206,23 @@ fn run() -> Result<i32> {
     }
 
     winusb::set_debug(debug);
+
+    // wait-for-* 系列：设备可能尚未出现，先做状态等待（无限，Ctrl-C 中断），再走正常流程。
+    // wait-for-disconnect 等设备消失后直接返回，无需连接。
+    if sub == "wait-for-disconnect" {
+        wait_for_disconnect();
+        let start_total = Instant::now();
+        let start = Instant::now();
+        println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+        println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+        return Ok(0);
+    }
+    if matches!(
+        sub.as_str(),
+        "wait-for-device" | "wait-for-bootloader" | "wait-for-fastboot" | "wait-for-fastbootd" | "wait-for-recovery"
+    ) {
+        wait_for_device_online(&serial);
+    }
 
     let mut fb = connect_fastboot(&serial)?;
     if wipe {
@@ -385,6 +416,99 @@ fn dispatch(
                 true,
             )?;
         }
+        // fastbootd 模式专属命令：创建 super 内逻辑分区。size 对齐 erase-block-size。
+        "create-logical-partition" => {
+            let partition =
+                rest.first().ok_or_else(|| anyhow!("create-logical-partition 缺少分区名"))?;
+            let size_str =
+                rest.get(1).ok_or_else(|| anyhow!("create-logical-partition 缺少大小"))?;
+            let size = parse_size(size_str)?;
+            let target = apply_slot(partition, slot);
+            let start = Instant::now();
+            match fb.create_logical_partition(&target, size) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // 下载内核（+可选 ramdisk）到设备 buffer 并启动，不刷写分区。
+        "boot" => {
+            let kernel = rest.first().ok_or_else(|| anyhow!("boot 缺少内核镜像路径"))?;
+            let ramdisk = rest.get(1).map(|s| s.as_str());
+            let kdata = fs::read(kernel).map_err(|e| anyhow!("读取内核镜像失败: {e}"))?;
+            let start = Instant::now();
+            match fb.boot(&kdata, ramdisk.map(|p| fs::read(p).map_err(|e| anyhow!("读取 ramdisk 失败: {e}"))).transpose()?.as_deref()) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // 把数据下载到设备 buffer（不 flash、不 boot）。用于需要手动后续操作的场景。
+        "stage" => {
+            let file = rest.first().ok_or_else(|| anyhow!("stage 缺少文件路径"))?;
+            let data = fs::read(file).map_err(|e| anyhow!("读取文件失败: {e}"))?;
+            let start = Instant::now();
+            match fb.download(&data, None) {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // 读取分区内容到文件（upload/fetch 别名）。
+        "upload" | "fetch" => {
+            let partition = rest.first().ok_or_else(|| anyhow!("{sub} 缺少分区名"))?;
+            let target = apply_slot(partition, slot);
+            let out_file = rest
+                .get(1)
+                .map(|s| PathBuf::from(s.as_str()))
+                .unwrap_or_else(|| PathBuf::from(format!("{target}.img")));
+            let start = Instant::now();
+            match fb.upload(&target) {
+                Ok(data) => {
+                    if let Err(e) = fs::write(&out_file, &data) {
+                        eprintln!("FAILED (本地写入 {out_file:?}: {e})");
+                        process::exit(1);
+                    }
+                    println!("Uploaded {target} ({} bytes) to {out_file:?}",
+                        data.len());
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // wait-for-*：设备出现/状态等待已在 run() 的 connect 之前完成（无限等待）。
+        // 此处设备已连接，直接确认。
+        "wait-for-device" | "wait-for-bootloader" | "wait-for-fastboot"
+        | "wait-for-fastbootd" | "wait-for-recovery" => {
+            let start = Instant::now();
+            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+        }
+        // wait-for-disconnect 已在 run() 中单独处理（等设备消失后返回），此处不可达。
+        "wait-for-disconnect" => {} 
         _ => {
             eprintln!("未知命令: {sub}");
             eprintln!("（使用 --help 查看可用命令）");
@@ -711,6 +835,42 @@ fn list_devices(long: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 等待 Fastboot 设备在线（无限等待，Ctrl-C 中断），用于 `wait-for-*` 命令。
+/// 与原生 fastboot 的 `< waiting for any device >` 一致：设备已出现则立即返回。
+fn wait_for_device_online(serial: &Option<String>) {
+    eprintln!("< waiting for any device >");
+    loop {
+        let present = match FastbootClient::enumerate() {
+            Ok(devs) => match serial {
+                Some(s) => devs.iter().any(|d| d.serial_number.as_deref() == Some(s.as_str())),
+                None => !devs.is_empty(),
+            },
+            Err(_) => false,
+        };
+        if present {
+            eprintln!("设备已就绪");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+/// 等待设备从 USB 断开（无限等待，Ctrl-C 中断），用于 `wait-for-disconnect`。
+fn wait_for_disconnect() {
+    eprintln!("< waiting for any device >");
+    loop {
+        let present = match FastbootClient::enumerate() {
+            Ok(devs) => !devs.is_empty(),
+            Err(_) => false,
+        };
+        if !present {
+            eprintln!("设备已断开");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
 }
 
 /// 连接 Fastboot 设备，支持按序列号筛选（Windows / WinUSB 后端）。
