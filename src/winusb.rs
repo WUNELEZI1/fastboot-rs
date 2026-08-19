@@ -1190,30 +1190,51 @@ impl WinUsbFastbootClient {
 
     /// 刷写分区。自动识别 sparse 镜像（Android sparse 格式）并刷写；原始镜像则整体下载后 `flash`。
     ///
-    /// **sparse 刷写协议（对齐 AOSP fastboot）**：若整个 sparse 字节流不超过设备 `max-download-size`，
-    /// 则**一次** `download` 整个 sparse 字节 + 一次 `flash:<part>`——设备端检测 buffer 的 sparse
-    /// magic 后自行解析 chunk，`DONT_CARE` 区域由设备跳过（不写 flash），`RAW`/`FILL` 写到正确偏移。
-    /// 这样 format 生成的小 sparse（结构 RAW + DONT_CARE 头）无需刷写整个分区，快且正确。
-    /// 若 sparse 字节超过 `max-download-size`（大镜像），回退为逐 chunk `download`+`flash`
-    /// （设备保持写入偏移追加），结果正确但未利用 sparse 跳过优化。
+    /// **sparse 刷写协议（对齐 AOSP fastboot）**：
+    /// - 整个 sparse 字节流 ≤ `max-download-size` → **一次** `download` 整个 sparse 字节 +
+    ///   一次 `flash:<part>`，设备端解析 sparse，DONT_CARE 由设备跳过。
+    /// - 超大 sparse → **resparse 分片**（对齐官方 `Sending sparse N/M`）：重切为多个 ≤
+    ///   `max-download-size` 的 sparse 分片，每片一次 `download`+`flash`（片间用 DONT_CARE 空洞
+    ///   跳转偏移）。这比逐 chunk download+flash 快得多（每片大块连续传输，往返少）。
+    ///
+    /// `on_piece`：每片 download 前调用 `(片号1起始, 总片数, 该片packed字节数)`，供上层输出
+    /// 官方风格的分片进度（如 `Sending sparse 1/22`）。
     pub fn flash(
         &mut self,
         partition: &str,
         image_data: &[u8],
         progress: Option<Arc<AtomicU64>>,
+        mut on_piece: Option<&mut dyn FnMut(PieceStage, usize, usize, usize)>,
     ) -> Result<()> {
         // 仅查询一次 max-download-size，并据其作为单次 USB 写入块大小（减少 WritePipe 调用次数）
         let block = self.safe_block_size();
         match crate::sparse::SparseImage::parse(image_data) {
-            Ok(_img) => {
-                // 整个 sparse 字节流能在一次 download 内放下 → 整包发送，设备端解析（快，DONT_CARE 跳过）。
+            Ok(img) => {
                 let max = self.max_download_size();
                 if max > 0 && (image_data.len() as u32) <= max {
+                    // 整包发送（format 生成的小 sparse 走这里，快）
                     self.download_and_flash(partition, image_data, block, progress)
                 } else {
-                    // 超大 sparse：逐 chunk download+flash（正确性兜底）
-                    let img = crate::sparse::SparseImage::parse(image_data).unwrap();
-                    self.flash_sparse(partition, &img, block, progress)
+                    // 超大 sparse：resparse 分片，每片一次 download+flash
+                    let pieces = img.resparse(max as usize)?;
+                    let total = pieces.len();
+                    for (idx, piece) in pieces.iter().enumerate() {
+                        if let Some(cb) = on_piece.as_mut() {
+                            cb(PieceStage::Sending, idx + 1, total, piece.len());
+                        }
+                        let t0 = std::time::Instant::now();
+                        // 分片也是独立 sparse：download 整片字节 + flash
+                        self.download_and_flash(partition, piece, block, progress.clone())?;
+                        if let Some(cb) = on_piece.as_mut() {
+                            cb(
+                                PieceStage::Written,
+                                idx + 1,
+                                total,
+                                t0.elapsed().as_millis() as usize,
+                            );
+                        }
+                    }
+                    Ok(())
                 }
             }
             Err(crate::sparse::SparseError::NotSparse) => {
@@ -1321,7 +1342,7 @@ impl WinUsbFastbootClient {
                 let _ = self.run_cmd_check("oem allow-flash-super");
             }
         }
-        self.flash("super", data, None)
+        self.flash("super", data, None, None)
     }
 
     /// 安装 GSI（`gsi <file>`，fastbootd 模式）。下载 GSI 镜像到 buffer 后发送 `gsi` 命令。
@@ -1436,7 +1457,7 @@ impl WinUsbFastbootClient {
             prefix.len() as u64,
             &mut sparse,
         )?;
-        self.flash(partition, &sparse, None)
+        self.flash(partition, &sparse, None, None)
     }
 
     /// 原始（非 sparse）镜像：按安全块大小分段 download+flash。
@@ -1639,6 +1660,15 @@ pub enum ResponseLine {
     Fail(String),
     /// DATA 响应（含后续下载字节数）
     Data(u32),
+}
+
+/// sparse 分片刷写的阶段事件，供 `flash` 的 `on_piece` 回调渲染官方风格输出：
+/// - `Sending`：该片开始下载，`data` 为该片 packed 字节数
+/// - `Written`：该片 download+flash 完成，`data` 为该片耗时（毫秒）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieceStage {
+    Sending,
+    Written,
 }
 
 // ==================== 下载辅助 ====================

@@ -216,6 +216,52 @@ impl<'a> SparseImage<'a> {
         Ok(())
     }
 
+    /// 把大 sparse 镜像重切为多个 ≤ `max_bytes` 的完整 sparse 分片（对齐 AOSP `sparse_file_resparse`）。
+    ///
+    /// 返回的每个分片都是**独立可 flash** 的 sparse 字节流：分片头声明该片结束时的绝对块数，
+    /// 第二片起在开头用 `DONT_CARE` 跳过已写区域（设备端解析时推进偏移不写 flash），后续
+    /// `RAW`/`FILL` 写到正确偏移——与官方 fastboot `Sending sparse N/M` 分片机制一致。
+    ///
+    /// `max_bytes` 应为设备 `max-download-size`（如 256MB）；分片内 chunk 累积的 packed 字节数
+    /// 不超过该值。每片自带独立 CRC-32 chunk（覆盖该片展开数据）。
+    pub fn resparse(&self, max_bytes: usize) -> Result<Vec<Vec<u8>>, SparseError> {
+        let bs = self.blk_size as u64;
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let mut cur: Vec<&ChunkMeta> = Vec::new();
+        // 当前片的 packed 字节预算：文件头 + 末尾 CRC chunk 头 + 4 字节
+        let mut cur_bytes = FILE_HDR_SIZE as usize + CHUNK_HDR_SIZE as usize + 4;
+        let mut cur_start_block = 0u64; // 该片起始绝对块号
+        let mut cur_end_block = 0u64; // 该片已含块的绝对末尾
+
+        for m in &self.chunks {
+            if m.ty == CHUNK_CRC32 {
+                continue;
+            }
+            let packed = chunk_packed_len(m);
+            let blocks = (m.bytes / bs) as u64;
+            // 非首片的空洞 DONT_CARE 也占一个 chunk 头
+            let hole_cost =
+                if cur.is_empty() && cur_start_block > 0 { CHUNK_HDR_SIZE as usize } else { 0 };
+            if !cur.is_empty() && cur_bytes + hole_cost + packed > max_bytes {
+                pieces.push(build_piece(self.data, &cur, cur_start_block, cur_end_block, self.blk_size)?);
+                cur.clear();
+                cur_bytes = FILE_HDR_SIZE as usize + CHUNK_HDR_SIZE as usize + 4;
+                cur_start_block = cur_end_block;
+            }
+            cur.push(m);
+            cur_bytes += packed;
+            cur_end_block += blocks;
+        }
+        if !cur.is_empty() {
+            pieces.push(build_piece(self.data, &cur, cur_start_block, cur_end_block, self.blk_size)?);
+        }
+        if pieces.is_empty() {
+            // 空镜像（只有 CRC chunk）：生成一个空分片（无数据）
+            pieces.push(build_piece(self.data, &[], 0, 0, self.blk_size)?);
+        }
+        Ok(pieces)
+    }
+
     /// 将原始镜像 `raw` 编码为 sparse 格式，追加写入 `out`。
     ///
     /// 编码策略（与 AOSP `make_sparse` 一致）：
@@ -414,6 +460,81 @@ fn write_chunk_header(out: &mut Vec<u8>, ty: u16, chunk_sz: u32, extra: u32) {
     out.extend_from_slice(&0u16.to_le_bytes()); // reserved1
     out.extend_from_slice(&chunk_sz.to_le_bytes());
     out.extend_from_slice(&total_sz.to_le_bytes());
+}
+
+/// chunk 在 sparse 格式下的 packed 字节数（头 + 数据）。
+fn chunk_packed_len(m: &ChunkMeta) -> usize {
+    match m.ty {
+        CHUNK_RAW => CHUNK_HDR_SIZE as usize + m.len,
+        CHUNK_FILL => CHUNK_HDR_SIZE as usize + 4,
+        CHUNK_DONT_CARE => CHUNK_HDR_SIZE as usize,
+        _ => CHUNK_HDR_SIZE as usize,
+    }
+}
+
+/// 组装一个 sparse 分片：文件头 + 起始空洞 DONT_CARE（若非首片）+ 数据 chunk + CRC32 chunk。
+///
+/// `start_block` 为该片在原始镜像中的起始绝对块号（非首片时 >0，先写一个 DONT_CARE 跳过）；
+/// `end_block` 为该片结束的绝对块号，写入文件头 `total_blks`（设备端据此校验写满）。
+fn build_piece(
+    data: &[u8],
+    chunks: &[&ChunkMeta],
+    start_block: u64,
+    end_block: u64,
+    block_size: u32,
+) -> Result<Vec<u8>, SparseError> {
+    let bs = block_size as u64;
+    let hole = if start_block > 0 { 1 } else { 0 };
+    let total_chunks = hole + chunks.len() + 1; // +1 CRC
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // major
+    out.extend_from_slice(&0u16.to_le_bytes()); // minor
+    out.extend_from_slice(&FILE_HDR_SIZE.to_le_bytes());
+    out.extend_from_slice(&CHUNK_HDR_SIZE.to_le_bytes());
+    out.extend_from_slice(&block_size.to_le_bytes());
+    out.extend_from_slice(&(end_block as u32).to_le_bytes());
+    out.extend_from_slice(&(total_chunks as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // checksum
+
+    let mut crc = Crc32::new();
+    let mut fbuf = [0u8; 4096];
+
+    // 起始空洞：DONT_CARE 跳过 [0, start_block)
+    if hole > 0 {
+        let bytes = start_block * bs;
+        write_chunk_header(&mut out, CHUNK_DONT_CARE, start_block as u32, 0);
+        feed_repeated(&mut crc, &[], bytes);
+    }
+
+    for m in chunks {
+        let blocks = (m.bytes / bs) as u32;
+        match m.ty {
+            CHUNK_RAW => {
+                write_chunk_header(&mut out, CHUNK_RAW, blocks, m.len as u32);
+                let chunk_data = &data[m.offset..m.offset + m.len];
+                out.extend_from_slice(chunk_data);
+                crc.feed(chunk_data);
+            }
+            CHUNK_FILL => {
+                write_chunk_header(&mut out, CHUNK_FILL, blocks, 4);
+                out.extend_from_slice(&m.value.to_le_bytes());
+                fill_buf(&mut fbuf, m.value);
+                feed_repeated(&mut crc, &fbuf, m.bytes);
+            }
+            CHUNK_DONT_CARE => {
+                write_chunk_header(&mut out, CHUNK_DONT_CARE, blocks, 0);
+                feed_repeated(&mut crc, &[], m.bytes);
+            }
+            _ => {}
+        }
+    }
+
+    // 末尾 CRC32 chunk
+    write_chunk_header(&mut out, CHUNK_CRC32, 0, 4);
+    out.extend_from_slice(&crc.finalize().to_le_bytes());
+    Ok(out)
 }
 
 /// 用 4 字节 `value` 填满 `buf`（按小端字重复）。
@@ -650,5 +771,77 @@ mod tests {
         let full_img = SparseImage::parse(&full).unwrap();
         assert_eq!(full_img.expanded_size(), 4096 * 16);
         full_img.verify_crc().unwrap();
+    }
+
+    #[test]
+    fn resparse_pieces_consistent() {
+        // 构造 64 块数据：交替非零 RAW 段与全零段（含 FILL），强制 resparse 分片
+        let mut raw = Vec::new();
+        for i in 0..64u32 {
+            // 每块：前 16 块非零（RAW），中间全零，后 16 块均匀填充
+            if i < 16 {
+                for j in 0..1024u32 {
+                    raw.extend_from_slice(&(i * 1024 + j).to_le_bytes());
+                }
+            } else if i >= 48 {
+                raw.extend_from_slice(&vec![0xCDu8; 4096]);
+            } else {
+                raw.resize(raw.len() + 4096, 0);
+            }
+        }
+        let mut out = Vec::new();
+        SparseImage::write(&raw, 4096, &mut out).unwrap();
+        let img = SparseImage::parse(&out).unwrap();
+        assert_eq!(img.expanded_size(), raw.len() as u64);
+
+        // 用很小的 max_bytes 强制切成多片（64 块 262KB 展开 / 48KB 预算 → 至少 2 片）
+        let pieces = img.resparse(48 * 1024).unwrap();
+        assert!(pieces.len() >= 2, "期望至少 2 片，实际 {}", pieces.len());
+
+        // 每片都是可解析的独立 sparse
+        for (i, piece) in pieces.iter().enumerate() {
+            let pimg = SparseImage::parse(piece)
+                .unwrap_or_else(|e| panic!("分片 {} 解析失败: {e}", i + 1));
+            pimg.verify_crc()
+                .unwrap_or_else(|e| panic!("分片 {} CRC 校验失败: {e}", i + 1));
+            // 每片 packed 大小不超过预算（允许略超：单 chunk 超过 max 时无法再切）
+            assert!(
+                piece.len() <= 48 * 1024 + 4096,
+                "分片 {} 过大: {}",
+                i + 1,
+                piece.len()
+            );
+        }
+
+        // 模拟设备端行为：逐片解析 sparse 并写入分区（DONT_CARE 空洞跳过不写、RAW/FILL 写绝对偏移）
+        let mut partition = vec![0u8; raw.len()];
+        for piece in &pieces {
+            let pimg = SparseImage::parse(piece).unwrap();
+            let mut off = 0usize;
+            for c in pimg.chunks() {
+                match c {
+                    SparseChunk::Raw(d) => {
+                        partition[off..off + d.len()].copy_from_slice(d);
+                        off += d.len();
+                    }
+                    SparseChunk::DontCare(b) => {
+                        off += b as usize; // 空洞：跳过，不写
+                    }
+                    SparseChunk::Fill { value, bytes } => {
+                        let w = value.to_le_bytes();
+                        let mut n = bytes;
+                        let mut pos = off;
+                        while n > 0 {
+                            partition[pos..pos + 4].copy_from_slice(&w);
+                            pos += 4;
+                            n -= 4;
+                        }
+                        off += bytes as usize;
+                    }
+                    SparseChunk::Crc(_) => {}
+                }
+            }
+        }
+        assert_eq!(partition, raw);
     }
 }

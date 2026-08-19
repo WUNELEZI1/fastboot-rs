@@ -908,7 +908,18 @@ fn flash_partition(
     let total = compute_flash_total(&data);
     let p = Progress::new(&format!("正在刷写 {partition}"), total);
     let start_cmd = Instant::now();
-    match fb.flash(partition, &data, Some(p.counter())) {
+    // 超大 sparse 分片时输出官方风格 "Sending sparse N/M (KB)" / "Writing '<part>'"
+    let mut piece_cb = |stage: winusb::PieceStage, idx: usize, n: usize, data: usize| {
+        match stage {
+            winusb::PieceStage::Sending => {
+                println!("Sending sparse '{partition}' {idx}/{n} ({} KB)", data / 1024);
+            }
+            winusb::PieceStage::Written => {
+                println!("Writing '{partition}' OKAY [{:7.3}s]", data as f64 / 1000.0);
+            }
+        }
+    };
+    match fb.flash(partition, &data, Some(p.counter()), Some(&mut piece_cb)) {
         Ok(()) => {
             p.finish();
             println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
@@ -1003,21 +1014,7 @@ fn do_flashall(
         println!("Flashing {partition}");
         let data = fs::read(&path).map_err(|e| anyhow!("读取 {name} 镜像失败: {e}"))?;
         let data = maybe_rewrite_vbmeta(data, opts);
-        let total = compute_flash_total(&data);
-        let p = Progress::new(&format!("正在刷写 {partition}"), total);
-        let start_cmd = Instant::now();
-        match fb.flash(&partition, &data, Some(p.counter())) {
-            Ok(()) => {
-                p.finish();
-                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
-                println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
-            }
-            Err(e) => {
-                p.finish();
-                eprintln!("FAILED (remote: '{e}')");
-                process::exit(1);
-            }
-        }
+        flash_image(fb, &partition, &data, start_total)?;
     }
 
     // 3b) 刷 OS 分区
@@ -1027,21 +1024,7 @@ fn do_flashall(
         println!("--------------------------------------------");
         println!("Flashing {partition}");
         let data = fs::read(&path).map_err(|e| anyhow!("读取 {name} 镜像失败: {e}"))?;
-        let total = compute_flash_total(&data);
-        let p = Progress::new(&format!("正在刷写 {partition}"), total);
-        let start_cmd = Instant::now();
-        match fb.flash(&partition, &data, Some(p.counter())) {
-            Ok(()) => {
-                p.finish();
-                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
-                println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
-            }
-            Err(e) => {
-                p.finish();
-                eprintln!("FAILED (remote: '{e}')");
-                process::exit(1);
-            }
-        }
+        flash_image(fb, &partition, &data, start_total)?;
     }
 
     // 4) -w：擦除用户数据
@@ -1051,6 +1034,41 @@ fn do_flashall(
 
     println!("--------------------------------------------");
     Ok(())
+}
+
+/// 刷写单个分区镜像（flashall 用），带进度条与 sparse 分片输出（官方风格），失败即退出码 1。
+fn flash_image(
+    fb: &mut FastbootClient,
+    partition: &str,
+    data: &[u8],
+    start_total: Instant,
+) -> Result<()> {
+    let total = compute_flash_total(data);
+    let p = Progress::new(&format!("正在刷写 {partition}"), total);
+    let start_cmd = Instant::now();
+    let mut piece_cb = |stage: winusb::PieceStage, idx: usize, n: usize, d: usize| {
+        match stage {
+            winusb::PieceStage::Sending => {
+                println!("Sending sparse '{partition}' {idx}/{n} ({} KB)", d / 1024);
+            }
+            winusb::PieceStage::Written => {
+                println!("Writing '{partition}' OKAY [{:7.3}s]", d as f64 / 1000.0);
+            }
+        }
+    };
+    match fb.flash(partition, data, Some(p.counter()), Some(&mut piece_cb)) {
+        Ok(()) => {
+            p.finish();
+            println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            Ok(())
+        }
+        Err(e) => {
+            p.finish();
+            eprintln!("FAILED (remote: '{e}')");
+            process::exit(1);
+        }
+    }
 }
 
 /// 解析镜像路径：优先 `<slot> 后缀`（如 boot_a.img），否则裸名（boot.img）。
