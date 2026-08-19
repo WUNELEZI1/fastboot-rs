@@ -1188,9 +1188,14 @@ impl WinUsbFastbootClient {
         Ok(())
     }
 
-    /// 刷写分区。自动识别 sparse 镜像（Android sparse 格式）并按 chunk 还原写入；
-    /// 原始镜像则整体下载后 `flash`。bootloader 在多次 `flash:<part>` 之间保持写入偏移，
-    /// 因此每个 chunk 单独 `download`+`flash` 即可顺序写满分区。
+    /// 刷写分区。自动识别 sparse 镜像（Android sparse 格式）并刷写；原始镜像则整体下载后 `flash`。
+    ///
+    /// **sparse 刷写协议（对齐 AOSP fastboot）**：若整个 sparse 字节流不超过设备 `max-download-size`，
+    /// 则**一次** `download` 整个 sparse 字节 + 一次 `flash:<part>`——设备端检测 buffer 的 sparse
+    /// magic 后自行解析 chunk，`DONT_CARE` 区域由设备跳过（不写 flash），`RAW`/`FILL` 写到正确偏移。
+    /// 这样 format 生成的小 sparse（结构 RAW + DONT_CARE 头）无需刷写整个分区，快且正确。
+    /// 若 sparse 字节超过 `max-download-size`（大镜像），回退为逐 chunk `download`+`flash`
+    /// （设备保持写入偏移追加），结果正确但未利用 sparse 跳过优化。
     pub fn flash(
         &mut self,
         partition: &str,
@@ -1200,7 +1205,17 @@ impl WinUsbFastbootClient {
         // 仅查询一次 max-download-size，并据其作为单次 USB 写入块大小（减少 WritePipe 调用次数）
         let block = self.safe_block_size();
         match crate::sparse::SparseImage::parse(image_data) {
-            Ok(img) => self.flash_sparse(partition, &img, block, progress),
+            Ok(_img) => {
+                // 整个 sparse 字节流能在一次 download 内放下 → 整包发送，设备端解析（快，DONT_CARE 跳过）。
+                let max = self.max_download_size();
+                if max > 0 && (image_data.len() as u32) <= max {
+                    self.download_and_flash(partition, image_data, block, progress)
+                } else {
+                    // 超大 sparse：逐 chunk download+flash（正确性兜底）
+                    let img = crate::sparse::SparseImage::parse(image_data).unwrap();
+                    self.flash_sparse(partition, &img, block, progress)
+                }
+            }
             Err(crate::sparse::SparseError::NotSparse) => {
                 self.flash_raw(partition, image_data, block, progress)
             }
@@ -1265,7 +1280,8 @@ impl WinUsbFastbootClient {
     /// 用「文件系统结构前缀 + 其余全零」封装成覆盖整个分区的 sparse 后刷写。
     ///
     /// format 场景使用：结构前缀只占结构区内存（ext4 ~80KB / f2fs ~16MB），剩余区域以
-    /// sparse `DONT_CARE` 表示（刷写时以零推进写入偏移），避免为整块分区分配内存导致 OOM。
+    /// sparse `DONT_CARE` 表示（设备端解析 sparse 时跳过，不刷写全分区）。整个 sparse 很小，
+    /// 一次 `download` 即完成——**不会**像逐块刷零那样写满整个分区。
     fn flash_sparse_from_prefix(
         &mut self,
         partition: &str,
@@ -1274,11 +1290,8 @@ impl WinUsbFastbootClient {
     ) -> Result<()> {
         let mut sparse = Vec::new();
         crate::sparse::SparseImage::write_partition_sparse(prefix, 4096, partition_size, &mut sparse)?;
-        let block = self.safe_block_size();
-        match crate::sparse::SparseImage::parse(&sparse) {
-            Ok(img) => self.flash_sparse(partition, &img, block, None),
-            Err(e) => bail!("生成的 sparse 镜像解析失败: {e}"),
-        }
+        // flash 识别 sparse 后一次 download 整个 sparse 字节（≤ max-download-size），设备端解析
+        self.flash(partition, &sparse, None)
     }
 
     /// 原始（非 sparse）镜像：按安全块大小分段 download+flash。
@@ -1404,6 +1417,15 @@ impl WinUsbFastbootClient {
                 v.clamp(MIN as u64, MAX as u64) as usize
             }
             Err(_) => DEFAULT,
+        }
+    }
+
+    /// 设备声明的 `max-download-size`（原始值，不做 clamp）。用于判断一次 `download` 能容纳的数据
+    /// 上限（本机 MediaTek LK 为 0x8000000 = 128MB）。
+    fn max_download_size(&mut self) -> u32 {
+        match self.get_var("max-download-size") {
+            Ok(s) => Self::parse_size(&s).unwrap_or(0) as u32,
+            Err(_) => 0,
         }
     }
 
