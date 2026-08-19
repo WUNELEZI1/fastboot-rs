@@ -1210,6 +1210,9 @@ impl WinUsbFastbootClient {
         let block = self.safe_block_size();
         match crate::sparse::SparseImage::parse(image_data) {
             Ok(img) => {
+                // 动态分区（super 内逻辑分区，fastbootd 下）：若镜像展开大小超出当前分区大小，
+                // 先 resize 扩容（对齐官方 flash 前的 "Resizing '<part>'" 行为），避免 flash 失败。
+                self.maybe_resize_for_flash(partition, img.expanded_size())?;
                 let max = self.max_download_size();
                 if max > 0 && (image_data.len() as u32) <= max {
                     // 整包发送（format 生成的小 sparse 走这里，快）
@@ -1238,10 +1241,51 @@ impl WinUsbFastbootClient {
                 }
             }
             Err(crate::sparse::SparseError::NotSparse) => {
+                // 动态分区：raw 镜像按文件长度判断是否需要 resize
+                self.maybe_resize_for_flash(partition, image_data.len() as u64)?;
                 self.flash_raw(partition, image_data, block, progress)
             }
             Err(e) => bail!("sparse 镜像解析失败: {e}"),
         }
+    }
+
+    /// 动态分区（super 内逻辑分区）刷写前：若 `need` 超过当前 `partition-size`，先 resize 扩容
+    /// （对齐官方 fastboot 刷写动态分区前的 "Resizing '<part>'" 行为）。非逻辑分区直接跳过。
+    fn maybe_resize_for_flash(&mut self, partition: &str, need: u64) -> Result<()> {
+        if need == 0 {
+            return Ok(());
+        }
+        let is_logical = match self.get_var(&format!("is-logical:{partition}")) {
+            Ok(v) => v.trim().eq_ignore_ascii_case("yes"),
+            Err(_) => return Ok(()), // 非 fastbootd / 变量不支持：跳过
+        };
+        if !is_logical {
+            return Ok(());
+        }
+        let cur = match self.get_var(&format!("partition-size:{partition}")) {
+            Ok(v) => Self::parse_size(&v).unwrap_or(0),
+            Err(_) => return Ok(()),
+        };
+        if cur > 0 && need > cur {
+            debug!(
+                "动态分区 {partition} 需 {} 字节 > 当前 {} 字节，先 resize",
+                need, cur
+            );
+            // 向上对齐到 erase-block-size（官方 resize 也做对齐）
+            let aligned = match self.get_var("erase-block-size") {
+                Ok(v) => {
+                    let eb = Self::parse_size(&v).unwrap_or(1);
+                    if eb > 1 {
+                        need.div_ceil(eb) * eb
+                    } else {
+                        need
+                    }
+                }
+                Err(_) => need,
+            };
+            self.run_cmd_check(&format!("resize-logical-partition:{partition}:{aligned}"))?;
+        }
+        Ok(())
     }
 
     /// 擦除分区。erase 非离线命令，需检查设备响应，避免设备拒绝时谎报成功。
@@ -1260,36 +1304,41 @@ impl WinUsbFastbootClient {
         Ok(())
     }
 
-    /// 读取设备返回的 `size` 字节原始数据（`upload` 回读用）。
+    /// 读取设备返回的 `size` 字节原始数据并写入 `writer`（`upload` 回读用，流式避免大分区 OOM）。
     ///
-    /// 协议：host 发 `upload:<part>` 后，设备先回 `DATA<size>`，随后发送 `size` 字节分区内容，
-    /// 最后 `OKAY`。本函数在收到 `DATA<size>` 后分块读取原始字节，返回完整数据（不含 OKAY）。
-    pub fn read_data(&mut self, size: u32) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(size as usize);
+    /// 协议（对齐官方 `fastboot_driver.cpp::RunAndReadBuffer`）：host 发 `upload:<part>` 后，
+    /// 设备先回 `DATA<size>`，随后发送 `size` 字节分区内容，**最后再回一个 `OKAY`/`FAIL`**。
+    /// 本函数读取 `size` 字节（分块写入 writer），随后读取末尾状态响应确认上传成功。
+    fn read_data_to<W: std::io::Write>(&mut self, size: u32, writer: &mut W) -> Result<()> {
         let mut remaining = size;
         while remaining > 0 {
             let resp = self.read_raw()?;
-            // DATA 响应后紧跟着原始字节；读满 min(buf, remaining) 即可
             let take = resp.len().min(remaining as usize);
             if take > 0 {
-                out.extend_from_slice(&resp[..take]);
+                writer
+                    .write_all(&resp[..take])
+                    .map_err(|e| anyhow!("写入上传数据失败: {e}"))?;
                 remaining -= take as u32;
             }
             if remaining == 0 {
                 break;
             }
-            // 一次 read 可能只返回部分数据，继续读
-            if take == 0 {
-                // 无数据且未满：继续等（设备分块发送）
-                continue;
+        }
+        // 读取末尾状态：OKAY 成功 / FAIL 失败（可能穿插 INFO/TEXT）
+        loop {
+            let resp = self.read_raw()?;
+            match Self::parse_resp(&resp)? {
+                FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
+                FastbootResponse::Okay(_) => return Ok(()),
+                FastbootResponse::Fail(reason) => bail!("upload 完成确认失败: {reason}"),
+                FastbootResponse::Data(_) => bail!("upload 响应异常（数据阶段后出现 DATA）"),
             }
         }
-        Ok(out)
     }
 
-    /// 读取分区内容（`upload`/`fetch` 命令）。发送 `upload:<partition>`，解析 DATA 长度后回读
-    /// 分区字节流，返回数据。
-    pub fn upload(&mut self, partition: &str) -> Result<Vec<u8>> {
+    /// 读取分区内容并写入文件（`upload`/`fetch` 命令）。发送 `upload:<partition>`，解析 DATA 长度后
+    /// 流式回读分区字节到文件（大分区不占内存），并读取末尾 OKAY。
+    pub fn upload_to_file(&mut self, partition: &str, out: &mut std::fs::File) -> Result<u64> {
         self.send_data(format!("upload:{partition}").as_bytes())?;
         let size = loop {
             let resp = self.read_raw()?;
@@ -1300,7 +1349,8 @@ impl WinUsbFastbootClient {
                 FastbootResponse::Fail(reason) => bail!("upload:{partition} 失败: {reason}"),
             }
         };
-        self.read_data(size)
+        self.read_data_to(size, out)?;
+        Ok(size as u64)
     }
 
     /// 下载内核（及可选 ramdisk）到设备 buffer 后发送 `boot` 命令，不刷写分区。

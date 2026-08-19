@@ -608,20 +608,22 @@ fn dispatch(
         // 读取分区内容到文件（upload/fetch 别名）。
         "upload" | "fetch" => {
             let partition = rest.first().ok_or_else(|| anyhow!("{sub} 缺少分区名"))?;
-            let target = apply_slot(partition, slot);
+            let target = resolve_partition(fb, partition, slot);
             let out_file = rest
                 .get(1)
                 .map(|s| PathBuf::from(s.as_str()))
                 .unwrap_or_else(|| PathBuf::from(format!("{target}.img")));
             let start = Instant::now();
-            match fb.upload(&target) {
-                Ok(data) => {
-                    if let Err(e) = fs::write(&out_file, &data) {
-                        eprintln!("FAILED (本地写入 {out_file:?}: {e})");
-                        process::exit(1);
-                    }
-                    println!("Uploaded {target} ({} bytes) to {out_file:?}",
-                        data.len());
+            let mut f = match fs::File::create(&out_file) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("FAILED (本地创建 {out_file:?}: {e})");
+                    process::exit(1);
+                }
+            };
+            match fb.upload_to_file(&target, &mut f) {
+                Ok(size) => {
+                    println!("Uploaded {target} ({size} bytes) to {out_file:?}");
                     println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
                     println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
                 }

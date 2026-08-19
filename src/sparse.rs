@@ -238,6 +238,11 @@ impl<'a> SparseImage<'a> {
                 continue;
             }
             let packed = chunk_packed_len(m);
+            // 单 chunk packed 超过 max_bytes 无法细分（RAW 是连续数据），download 会被设备拒绝，
+            // 提前报错而不是静默生成超限分片。
+            if packed > max_bytes {
+                return Err(SparseError::BadChunk);
+            }
             let blocks = (m.bytes / bs) as u64;
             // 非首片的空洞 DONT_CARE 也占一个 chunk 头
             let hole_cost =
