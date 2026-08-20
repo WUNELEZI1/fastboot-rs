@@ -1143,24 +1143,29 @@ fn resolve_image(
 
 /// 应用 --disable-verity / --disable-verification：修改 vbmeta 镜像的 flags 字段。
 ///
-/// AVB vbmeta 头中 flags 为**大端** 32 位，相对镜像起始偏移 123（AVB_MAGIC 8 + 版本 4 +
-/// 认证数据 64 + 辅助数据偏移 16 + ... + flags）。bit0=disable verity，bit1=disable verification。
+/// AVB vbmeta 头中 flags 为**大端** 32 位，位于镜像起始偏移 **120**（字节 120..124）。
+/// 字段布局（见 AOSP `external/avb/libavb/avb_vbmeta_image.h`）：
+///   magic[4]@0 + required_libavb_version_major(u32)@4 + _minor(u32)@8
+///   + authentication_data_block_size(u64)@12 + auxiliary_data_block_size(u64)@20
+///   + algorithm_type(u32)@28 + 各 u64 偏移字段@32..112 + rollback_index(u64)@112
+///   + **flags(u32)@120** + reserved0[4]@124 + release_string@128 ...
+/// bit0 = HASHTREE_DISABLED（disable verity），bit1 = VERIFICATION_DISABLED（disable verification）。
 fn maybe_rewrite_vbmeta(mut data: Vec<u8>, opts: &DispatchOpts<'_>) -> Vec<u8> {
     if !opts.disable_verity && !opts.disable_verification {
         return data;
     }
-    // 仅当是 AVB vbmeta 镜像（magic "AVB0"）才改写
-    if data.len() < 127 || &data[..4] != b"AVB0" {
+    // 仅当是 AVB vbmeta 镜像（magic "AVB0"）才改写；vbmeta 头固定 256 字节，至少需含 flags 字段（124 字节）。
+    if data.len() < 124 || &data[..4] != b"AVB0" {
         return data;
     }
-    let mut flags = u32::from_be_bytes([data[123], data[124], data[125], data[126]]);
+    let mut flags = u32::from_be_bytes([data[120], data[121], data[122], data[123]]);
     if opts.disable_verity {
         flags |= 0x01;
     }
     if opts.disable_verification {
         flags |= 0x02;
     }
-    data[123..127].copy_from_slice(&flags.to_be_bytes());
+    data[120..124].copy_from_slice(&flags.to_be_bytes());
     eprintln!("vbmeta flags 已修改 (0x{flags:08x})：--disable-verity/--disable-verification");
     data
 }

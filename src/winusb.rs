@@ -1910,7 +1910,9 @@ unsafe fn make_winusb_client(
             write_pipe,
         },
         max_out: 1024 * 1024,
-        max_in: 1024,
+        // 读取缓冲 1MiB：upload 回读大分区时避免每 1KB 一次 ReadFile/WinUsb_ReadPipe
+        // （此前固定 1024 字节，百 MB 分区需数十万次小读，极慢）。响应包通常很小，大缓冲无副作用。
+        max_in: 1024 * 1024,
         vid,
         pid,
     }
@@ -2157,7 +2159,7 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
                         write_pipe,
                     },
                     max_out: 1024 * 1024,
-                    max_in: 1024,
+                    max_in: 1024 * 1024,
                     vid: info.vendor_id,
                     pid: info.product_id,
                 });
