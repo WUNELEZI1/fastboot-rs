@@ -666,7 +666,7 @@ mod tests {
 
         // 用 write_partition_sparse 封装：expanded_size 应等于结构前缀长度（不铺满分区）
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse)
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse, true)
             .unwrap();
         let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
         assert_eq!(img.expanded_size(), image.len() as u64);
@@ -682,7 +682,7 @@ mod tests {
 
         // 结构自洽：CRC / expanded_size 不依赖分区大小
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse)
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse, true)
             .unwrap();
         let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
         assert_eq!(img.expanded_size(), image.len() as u64);

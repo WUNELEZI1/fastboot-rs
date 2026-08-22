@@ -1172,11 +1172,12 @@ fn maybe_rewrite_vbmeta(mut data: Vec<u8>, opts: &DispatchOpts<'_>) -> Vec<u8> {
 
 /// 擦除用户数据分区，等价原生 fastboot 的 -w：
 /// format userdata + erase metadata + erase md_udc + erase cache。
-/// 任一步 FAIL 则整体退出码 1。
+/// 任一步 FAIL 则整体退出码 1，但**不会中途硬终止**——各步独立处理，最后汇总。
+/// 分区不存在（如本机 MTK 无 cache 分区）时与原生一致：提示并跳过，不计入致命失败。
 fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
     let mut failed = false;
 
-    // 1) format userdata（生成最小 ext4 镜像并刷写）
+    // 1) format userdata（生成最小 ext4 镜像并刷写）；失败仅标记，不终止，继续后续擦除。
     let start = Instant::now();
     match fb.format_partition("userdata", None) {
         Ok(()) => {
@@ -1184,8 +1185,7 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
             println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
         }
         Err(e) => {
-            eprintln!("FAILED (remote: '{e}')");
-            eprintln!("fastboot: error: Command failed");
+            eprintln!("警告: format userdata 失败，跳过（{e}）");
             failed = true;
         }
     }
@@ -1213,6 +1213,7 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
     }
 
     if failed {
+        // 与原生 -w 行为对齐：因某步失败而返回非零退出码，但不在此处打印额外 error 文案。
         process::exit(1);
     }
     Ok(())

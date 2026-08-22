@@ -360,11 +360,18 @@ impl<'a> SparseImage<'a> {
     ///
     /// 要求：`prefix.len()` 必须是 `block_size` 的整数倍，且 `total_size >= prefix.len()`。
     /// 生成的 sparse 自带正确 CRC-32 chunk（覆盖整个分区展开后的数据）。
+    ///
+    /// `allow_dont_care`：是否允许用 `CHUNK_DONT_CARE` 表示全零块。
+    /// - `true`：零块写为 DONT_CARE（设备端跳过，不产生写入流量），适合通用 AOSP fastboot。
+    /// - `false`：零块改为 `CHUNK_FILL`（值 0，4 字节载荷）—— 部分设备（本机 MediaTek LK /
+    ///   fastbootd）的 fastboot 实现**拒绝 DONT_CARE**（`Bogus chunk size for chunk type Dont
+    ///   Care`），FILL-0 写入零，语义等价且被所有实现接受。format 场景用 `false`。
     pub fn write_partition_sparse(
         prefix: &[u8],
         block_size: u32,
         total_size: u64,
         out: &mut Vec<u8>,
+        allow_dont_care: bool,
     ) -> Result<(), SparseError> {
         let bs = block_size as usize;
         if block_size == 0 || !block_size.is_power_of_two() || bs % 4 != 0 {
@@ -385,6 +392,8 @@ impl<'a> SparseImage<'a> {
         }
         let zero_blocks = total_blocks - prefix_blocks;
 
+        // zero 块展开后的 CRC 参与方式（FILL/DONT_CARE 都是既定内容，CRC 都需覆盖）
+        // 注意：当有零块时，chunk 数多 1（不论用 DONT_CARE 还是 FILL）。
         // ---- 文件头 ----
         // chunk 数 = prefix 内每块 1 个（含 DONT_CARE/FILL/RAW）+ 剩余零合并 1 个（若 >0）+ 末尾 CRC32
         let total_chunks = prefix_blocks + if zero_blocks > 0 { 1 } else { 0 } + 1;
@@ -406,8 +415,16 @@ impl<'a> SparseImage<'a> {
             let block = &prefix[bi * bs..bi * bs + bs];
             match classify(block) {
                 Class::Zero => {
-                    write_chunk_header(out, CHUNK_DONT_CARE, 1, 0);
-                    feed_repeated(&mut crc, &[], bs as u64);
+                    if allow_dont_care {
+                        write_chunk_header(out, CHUNK_DONT_CARE, 1, 0);
+                        feed_repeated(&mut crc, &[], bs as u64);
+                    } else {
+                        // 不支持 DONT_CARE 的设备：用 FILL(0) 写零，语义等价且被接受
+                        write_chunk_header(out, CHUNK_FILL, 1, 4);
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        fill_buf(&mut fbuf, 0);
+                        feed_repeated(&mut crc, &fbuf, bs as u64);
+                    }
                 }
                 Class::Fill(value) => {
                     write_chunk_header(out, CHUNK_FILL, 1, 4);
@@ -423,11 +440,18 @@ impl<'a> SparseImage<'a> {
             }
         }
 
-        // 剩余全零区域：合并为一个 DONT_CARE（覆盖 zero_blocks 个块）
+        // 剩余全零区域：合并为一个 chunk（DONT_CARE 或 FILL(0)，依 allow_dont_care）
         if zero_blocks > 0 {
             let bytes = zero_blocks as u64 * block_size as u64;
-            write_chunk_header(out, CHUNK_DONT_CARE, zero_blocks, 0);
-            feed_repeated(&mut crc, &[], bytes);
+            if allow_dont_care {
+                write_chunk_header(out, CHUNK_DONT_CARE, zero_blocks, 0);
+                feed_repeated(&mut crc, &[], bytes);
+            } else {
+                write_chunk_header(out, CHUNK_FILL, zero_blocks, 4);
+                out.extend_from_slice(&0u32.to_le_bytes());
+                fill_buf(&mut fbuf, 0);
+                feed_repeated(&mut crc, &fbuf, bytes);
+            }
         }
 
         // ---- 末尾 CRC32 chunk ----
@@ -759,7 +783,7 @@ mod tests {
         raw.resize(4096 * 8, 0); // 8 块：前 1 块非零 RAW，其余全零 DONT_CARE
         let mut out = Vec::new();
         // 只写结构：total_size = raw.len()，不覆盖"虚拟分区"剩余
-        SparseImage::write_partition_sparse(&raw, 4096, raw.len() as u64, &mut out).unwrap();
+        SparseImage::write_partition_sparse(&raw, 4096, raw.len() as u64, &mut out, true).unwrap();
         let img = SparseImage::parse(&out).unwrap();
         assert_eq!(img.expanded_size(), raw.len() as u64);
         img.verify_crc().unwrap();
@@ -785,10 +809,53 @@ mod tests {
 
         // 对照：覆盖整个分区的版本（total_size 更大）应多出 DONT_CARE 尾
         let mut full = Vec::new();
-        SparseImage::write_partition_sparse(&raw, 4096, 4096 * 16, &mut full).unwrap();
+        SparseImage::write_partition_sparse(&raw, 4096, 4096 * 16, &mut full, true).unwrap();
         let full_img = SparseImage::parse(&full).unwrap();
         assert_eq!(full_img.expanded_size(), 4096 * 16);
         full_img.verify_crc().unwrap();
+    }
+
+    #[test]
+    fn write_partition_sparse_no_dont_care() {
+        // 部分设备（本机 MediaTek LK/fastbootd）拒绝 DONT_CARE 块
+        // （"Bogus chunk size for chunk type Dont Care"）。allow_dont_care=false 时
+        // 全零块必须改为 FILL(0)，生成的 sparse 不含任何 DONT_CARE chunk。
+        let mut raw = Vec::new();
+        for i in 0..8u32 {
+            if i == 0 {
+                for j in 0..1024u32 {
+                    raw.extend_from_slice(&(i * 1024 + j).to_le_bytes());
+                }
+            } else {
+                raw.resize(raw.len() + 4096, 0); // 全零块
+            }
+        }
+        let mut out = Vec::new();
+        SparseImage::write_partition_sparse(&raw, 4096, raw.len() as u64, &mut out, false).unwrap();
+        let img = SparseImage::parse(&out).unwrap();
+        // 必须没有任何 DONT_CARE chunk
+        for c in img.chunks() {
+            assert!(!matches!(c, SparseChunk::DontCare(_)));
+        }
+        // 展开内容与原数据一致（FILL(0) 写零 == 原零块内容）
+        let mut expanded = Vec::new();
+        for c in img.chunks() {
+            match c {
+                SparseChunk::Raw(d) => expanded.extend_from_slice(d),
+                SparseChunk::Fill { value, bytes } => {
+                    let w = value.to_le_bytes();
+                    let mut n = bytes;
+                    while n > 0 {
+                        expanded.extend_from_slice(&w);
+                        n -= 4;
+                    }
+                }
+                SparseChunk::DontCare(_) => panic!("不应出现 DONT_CARE"),
+                SparseChunk::Crc(_) => {}
+            }
+        }
+        assert_eq!(expanded, raw);
+        img.verify_crc().unwrap();
     }
 
     #[test]

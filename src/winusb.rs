@@ -1478,15 +1478,14 @@ impl WinUsbFastbootClient {
     /// 用「文件系统结构前缀 + 其余全零」封装成覆盖整个分区的 sparse 后刷写。
     ///
     /// format 场景使用：结构前缀只占结构区内存（ext4 ~80KB / f2fs ~16MB），剩余区域以
-    /// sparse `DONT_CARE` 表示（设备端解析 sparse 时跳过，不刷写全分区）。整个 sparse 很小，
+    /// sparse `FILL(0)` 表示（写零，不使用 DONT_CARE——本机 MediaTek LK / fastbootd 拒绝
+    /// DONT_CARE 块：`Bogus chunk size for chunk type Dont Care`）。整个 sparse 很小，
     /// 一次 `download` 即完成——**不会**像逐块刷零那样写满整个分区。
     /// format 刷写：先擦除分区（设备原生 erase，极快，清空旧数据），再刷写文件系统结构块。
     ///
-    /// **关键**：不生成覆盖整个分区的 sparse（结构 + 巨大 DONT_CARE）——本机 MediaTek LK /
-    /// fastbootd 对 sparse 的 DONT_CARE 区域是**写零**而非跳过（实测 `format system_b` 5.6GB
-    /// 花了 13 秒 ≈ 430MB/s 写零，userdata 238GB 直接无响应）。改为：erase 清空剩余区域
-    /// （fastboot 协议原生 erase，毫秒级）+ 只写结构块（几十 KB），快且正确（mkfs 语义下
-    /// 未分配块内容无关紧要）。
+    /// **关键**：不生成覆盖整个分区的 sparse（结构 + 巨大零区）——`total_size = prefix.len()`，
+    /// 即 sparse 只覆盖结构块本身（ext4 20 块 / f2fs 4098 块），其余分区区域由 format 前的
+    /// `erase` 清零、处于文件系统之外。这是规避 MTK "DONT_CARE 写零 / 拒绝" 问题的唯一正确做法。
     fn flash_sparse_from_prefix(
         &mut self,
         partition: &str,
@@ -1497,7 +1496,7 @@ impl WinUsbFastbootClient {
         if let Err(e) = self.erase(partition) {
             debug!("format 前 erase {partition} 失败（忽略，继续写结构）: {e}");
         }
-        // 2) 只写文件系统结构块：total_size = prefix.len()，不生成 DONT_CARE 尾，
+        // 2) 只写文件系统结构块：total_size = prefix.len()，且**禁用 DONT_CARE**（用 FILL(0) 写零），
         //    设备端只写入结构块，不会刷整个分区。
         let mut sparse = Vec::new();
         crate::sparse::SparseImage::write_partition_sparse(
@@ -1505,6 +1504,7 @@ impl WinUsbFastbootClient {
             4096,
             prefix.len() as u64,
             &mut sparse,
+            false,
         )?;
         self.flash(partition, &sparse, None, None)
     }

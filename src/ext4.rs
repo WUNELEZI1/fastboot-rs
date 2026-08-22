@@ -464,7 +464,7 @@ mod tests {
         // 用 write_partition_sparse 封装（format 实际用法：total_size = prefix.len()）。
         // expanded_size 应等于前缀长度（文件系统自身块数），而非整个分区大小——剩余分区由 erase 清零。
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse)
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse, true)
             .unwrap();
         let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
         assert_eq!(img.expanded_size(), image.len() as u64);
@@ -474,7 +474,7 @@ mod tests {
         let big = create_minimal_ext4(238u64 * 1024 * 1024 * 1024);
         assert_eq!(big.len(), 20 * 4096);
         let mut sparse2 = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&big, 4096, big.len() as u64, &mut sparse2)
+        crate::sparse::SparseImage::write_partition_sparse(&big, 4096, big.len() as u64, &mut sparse2, true)
             .unwrap();
         let img2 = crate::sparse::SparseImage::parse(&sparse2).unwrap();
         assert_eq!(img2.expanded_size(), big.len() as u64);
