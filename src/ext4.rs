@@ -241,9 +241,11 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
 
     // ==================== Inode Bitmap (Block 2) ====================
     let inode_bitmap_start = (2 * BLOCK_SIZE) as usize;
-    // 标记 inode 2 (root) 为已用
-    // inode 编号从 1 开始，所以 inode 2 对应 bit 1（bit 0 对应 inode 1 即 bad block inode）
-    image[inode_bitmap_start] |= 0x06; // bit 1 (inode 1) and bit 2 (inode 2) 已用
+    // 标记 inode 2 (root) 为已用；inode 编号从 1 开始，故 inode 2 对应 bit 1。
+    // 仅标记根目录这一已分配 inode，与 superblock / GDT 的「free_inodes = inodes_per_group - 1」
+    // （即仅 inode 2 已用）保持一致——此前误写 0x06 会把 inode 3 也标记为已用，导致位图与
+    // 空闲 inode 计数不一致，内核挂载 / fsck 可能报错。
+    image[inode_bitmap_start] |= 0x02; // bit 1 = inode 2 (root) 已用
 
     // ==================== Inode Table (Block 3 开始) ====================
     let inode_table_start = (3 * BLOCK_SIZE) as usize;
@@ -409,6 +411,20 @@ mod tests {
             image[1024 + 0x07],
         ]);
         assert_eq!(s_blocks_count, 36);
+
+        // 验证 inode 位图：仅 inode 2（根目录）标记为已用，与 superblock/GDT 的
+        // free_inodes = inodes_per_group - 1（仅 1 个已用 inode）严格一致。
+        // inode 编号从 1 开始：bit 0 = inode 1，bit 1 = inode 2。故已用位图应恰好为 0x02（bit 1）。
+        let inode_bitmap = image[2 * 4096]; // inode bitmap 在 block 2
+        assert_eq!(inode_bitmap, 0x02, "inode 位图应仅标记 inode 2 已用（0x02），与空闲计数一致");
+        // 空闲 inode 计数（superblock 0x10）= inodes_per_group - 1 = 255
+        let s_free_inodes = u32::from_le_bytes([
+            image[1024 + 0x10],
+            image[1024 + 0x11],
+            image[1024 + 0x12],
+            image[1024 + 0x13],
+        ]);
+        assert_eq!(s_free_inodes, INODES_PER_GROUP - 1);
 
         // 验证根目录 inode
         let inode_table_start = 3 * 4096;

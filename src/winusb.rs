@@ -1443,13 +1443,13 @@ impl WinUsbFastbootClient {
             "ext4" | "ext3" | "ext2" => {
                 debug!("文件系统: {} (分区: '{}', 大小: {} 字节)", fstype, partition, size);
                 let prefix = crate::ext4::create_minimal_ext4(size);
-                self.flash_sparse_from_prefix(partition, &prefix, size)?;
+                self.flash_sparse_from_prefix(partition, &prefix)?;
                 debug!("分区 '{}' 已格式化为 {}", partition, fstype);
             }
             "f2fs" => {
                 debug!("文件系统: f2fs (分区: '{}', 大小: {} 字节)", partition, size);
                 let prefix = crate::f2fs::create_minimal_f2fs(size);
-                self.flash_sparse_from_prefix(partition, &prefix, size)?;
+                self.flash_sparse_from_prefix(partition, &prefix)?;
                 debug!("分区 '{}' 已格式化为 f2fs", partition);
             }
             "raw" => {
@@ -1491,7 +1491,6 @@ impl WinUsbFastbootClient {
         &mut self,
         partition: &str,
         prefix: &[u8],
-        _partition_size: u64,
     ) -> Result<()> {
         // 1) 先擦除分区，清空旧数据（设备原生 erase，快）。失败不致命：分区可能不支持 erase，
         //    此时结构块仍会写入，未分配区保留旧数据（mkfs 语义可接受）。
