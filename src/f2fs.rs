@@ -128,34 +128,53 @@ const DENTRY_FILENAME: usize = 0x95C; // 1712 bytes (214 * 8)
 
 /// 生成最小 f2fs 文件系统镜像
 ///
-/// `partition_size`: 分区大小（字节），必须 >= 40MB
+/// ## 设计约束（format 大分区，如 userdata 上百 GB）
+///
+/// 调用方 [`crate::sparse::SparseImage::write_partition_sparse`] 封装时传入 `total_size = prefix.len()`
+/// （只刷结构块，不覆盖整个分区）——剩余区域由 format 前的 `erase` 清零、处于文件系统之外。因此本
+/// 生成器产出的文件系统**只声明其自身结构所占的块/段数**（约 9 个 segment ≈ 18MB），而非整个分区大小。
+/// 这与官方 `make_f2fs` 铺满分区不同，却是我们「erase + 只写结构」方案下内部自洽的唯一正确做法
+/// （否则 `total_blocks` 远超实际写入结构，内核会拒绝挂载）。
+///
+/// f2fs 的最小可行布局至少需要 9 个 segment：SB(1) + CP(2) + SIT(≥1) + NAT(≥1) + SSA(≥1) + MAIN(≥1)。
+/// 本实现固定使用 seg_ckpt/seg_sit/seg_nat = 各 2（`main_blkaddr` 恒为 4096），结构区最远到
+/// `main_blkaddr + 2`，故 `total_blocks` 恒为 4098 → `total_segments = 9`，`seg_main = 1`（刚好容纳
+/// 根 inode + 根目录数据块）。该布局对任意分区大小都自洽。
+///
+/// `partition_size`: 分区大小（字节），仅用于最低合法性校验。
 pub fn create_minimal_f2fs(partition_size: u64) -> Vec<u8> {
+    // 最小可行 f2fs 结构占用 9 个 segment（≈18MB）；要求分区至少能容纳结构区。
     assert!(
-        partition_size >= 40 * 1024 * 1024,
-        "分区太小，f2fs 至少需要 40MB"
+        partition_size >= 9 * BLOCKS_PER_SEG as u64 * BLOCK_SIZE as u64,
+        "分区太小，无法容纳 f2fs 结构区（至少需 {} 字节）",
+        9 * BLOCKS_PER_SEG as u64 * BLOCK_SIZE as u64
     );
 
-    let total_blocks = (partition_size / BLOCK_SIZE as u64) as u32;
-    let total_segments = total_blocks / BLOCKS_PER_SEG;
-
-    // 元数据段数（最小值）
-    let seg_ckpt: u32 = 2;
-    let seg_sit: u32 = 2;
-    let seg_nat: u32 = 2;
-    let seg_ssa: u32 = 1;
-    let seg_main = total_segments - 1 - seg_ckpt - seg_sit - seg_nat - seg_ssa;
-
-    // 块地址
+    // 块地址（固定布局，与分区大小无关）
     let seg0_blkaddr: u32 = 0;
     let cp_blkaddr: u32 = BLOCKS_PER_SEG; // 512
+    let seg_ckpt: u32 = 2;
     let sit_blkaddr: u32 = cp_blkaddr + seg_ckpt * BLOCKS_PER_SEG; // 1536
+    let seg_sit: u32 = 2;
     let nat_blkaddr: u32 = sit_blkaddr + seg_sit * BLOCKS_PER_SEG; // 2560
+    let seg_nat: u32 = 2;
     let ssa_blkaddr: u32 = nat_blkaddr + seg_nat * BLOCKS_PER_SEG; // 3584
+    let seg_ssa: u32 = 1;
     let main_blkaddr: u32 = ssa_blkaddr + seg_ssa * BLOCKS_PER_SEG; // 4096
+
+    // 文件系统只声明其自身结构所占的块/段数（单 main segment 即可容纳根 inode + 根目录）。
+    let total_blocks = main_blkaddr + ROOT_DATA_BLOCK_OFFSET + 1; // 4098
+    let total_segments = total_blocks.div_ceil(BLOCKS_PER_SEG); // 9
+    let seg_main = total_segments - 1 - seg_ckpt - seg_sit - seg_nat - seg_ssa; // 1
 
     let root_ino = ROOT_NID;
     let node_ino: u32 = 1;
     let meta_ino: u32 = 2;
+
+    // SIT / NAT 版本位图（位于 checkpoint 内）的字节大小：按「每个元数据 block 1 bit」计算，
+    // 取代原先写死的 64 / 256，保证与 seg_sit / seg_nat 段数一致（覆盖全部主区域 segment）。
+    let sit_ver_bitmap_bytesize = (seg_sit * BLOCKS_PER_SEG).div_ceil(8);
+    let nat_ver_bitmap_bytesize = (seg_nat * BLOCKS_PER_SEG).div_ceil(8);
 
     // 只分配「结构区」大小的内存（superblock/checkpoint/SIT/NAT/SSA + 主区域根 inode/目录数据块，
     // 最远到 main_blkaddr + ROOT_DATA_BLOCK_OFFSET），避免为整个分区分配内存——format 大分区
@@ -208,9 +227,6 @@ pub fn create_minimal_f2fs(partition_size: u64) -> Vec<u8> {
     );
 
     // ==================== Checkpoint (块 cp_blkaddr 和 cp_blkaddr + BLOCKS_PER_SEG) ====================
-    let sit_ver_bitmap_bytesize = 64u32; // 固定最小值
-    let nat_ver_bitmap_bytesize = 256u32; // 固定最小值
-
     write_checkpoint(
         &mut image,
         cp_blkaddr as usize * BLOCK_SIZE,
@@ -238,31 +254,28 @@ pub fn create_minimal_f2fs(partition_size: u64) -> Vec<u8> {
     );
 
     // ==================== SIT (块 sit_blkaddr) ====================
-    // 只需要第一个 SIT block 有数据，标记所有已用 segment
+    // 标记所有已用 segment：前 8 个为元数据段（SB/CP/SIT/NAT/SSA），第 9 个（seg 8）为
+    // 根主区域段，含根 inode（main_blkaddr）+ 根目录数据块（main_blkaddr+1），vblocks=2。
     let sit_block_offset = sit_blkaddr as usize * BLOCK_SIZE;
-    for seg_idx in 0..(1 + seg_ckpt + seg_sit + seg_nat + seg_ssa + 1) as usize {
-        // SB(1) + CP(2) + SIT(2) + NAT(2) + SSA(1) + root main(1) = 9 segments
-        // 但实际上只有前几个 segment 有数据
-        // 如果 seg_idx >= 7 (SSA area), 它是 metadata segment, 标记 vblocks=0
-        // 前 8 个 segment (0-7) 是 metadata
-        if seg_idx < 8 {
-            // Segment 0 (SB): blocks 0,1 used
-            // Segment 1 (CP1): block 512 used
-            // Segment 2 (CP2): block 1024 used
-            // Segment 3 (SIT1): block 1536 used
-            // Segment 4 (SIT2): 0 used
-            // Segment 5 (NAT1): block 2560 used
-            // Segment 6 (NAT2): 0 used
-            // Segment 7 (SSA): block 3584 used
-            let vblocks = match seg_idx {
-                0 => 2, // SB: 2 blocks
-                1..=7 => 1, // CP, SIT, NAT, SSA: 1 block each
-                _ => 0,
-            };
-            let block_idx = sit_block_offset + seg_idx / SIT_ENTRY_PER_BLOCK as usize * BLOCK_SIZE;
-            let entry_idx = seg_idx % SIT_ENTRY_PER_BLOCK as usize;
-            write_sit_entry(&mut image, block_idx, entry_idx, vblocks);
-        }
+    for seg_idx in 0..total_segments as usize {
+        // Segment 0 (SB): blocks 0,1 used
+        // Segment 1 (CP1): block 512 used
+        // Segment 2 (CP2): block 1024 used
+        // Segment 3 (SIT1): block 1536 used
+        // Segment 4 (SIT2): 0 used
+        // Segment 5 (NAT1): block 2560 used
+        // Segment 6 (NAT2): 0 used
+        // Segment 7 (SSA): block 3584 used
+        // Segment 8 (root main): root inode + root dir data = 2 blocks
+        let vblocks = match seg_idx {
+            0 => 2,                             // SB: 2 blocks
+            1..=7 => 1,                         // CP, SIT, NAT, SSA: 1 block each
+            8 => 2,                             // root main: root inode + root dir data
+            _ => 0,
+        };
+        let block_idx = sit_block_offset + seg_idx / SIT_ENTRY_PER_BLOCK as usize * BLOCK_SIZE;
+        let entry_idx = seg_idx % SIT_ENTRY_PER_BLOCK as usize;
+        write_sit_entry(&mut image, block_idx, entry_idx, vblocks);
     }
 
     // ==================== NAT (块 nat_blkaddr) ====================
@@ -575,7 +588,7 @@ mod tests {
     fn test_create_minimal_f2fs_128mb() {
         let partition_size = 128 * 1024 * 1024u64;
         let image = create_minimal_f2fs(partition_size);
-        // 现在返回结构前缀（superblock/CP/SIT/NAT/SSA + 主区域根 inode/目录数据块），
+        // 结构前缀（superblock/CP/SIT/NAT/SSA + 主区域根 inode/目录数据块），
         // 长度 = (main_blkaddr=4096 + ROOT_DATA_BLOCK_OFFSET=1 + 1) * 4096，不依赖分区大小
         assert_eq!(image.len(), 4098 * 4096);
 
@@ -651,13 +664,29 @@ mod tests {
         assert_eq!(image[root_data_offset + DENTRY_FILENAME + 8], b'.');
         assert_eq!(image[root_data_offset + DENTRY_FILENAME + 9], b'.');
 
-        // 用 write_partition_sparse 封装为覆盖整个分区的 sparse：expanded_size 应为分区大小
+        // 用 write_partition_sparse 封装：expanded_size 应等于结构前缀长度（不铺满分区）
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, partition_size, &mut sparse)
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse)
             .unwrap();
         let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
-        assert_eq!(img.expanded_size(), partition_size);
+        assert_eq!(img.expanded_size(), image.len() as u64);
         img.verify_crc().unwrap(); // CRC 自洽
+    }
+
+    #[test]
+    fn test_create_minimal_f2fs_238gb() {
+        // 大分区（如 userdata 238GB）：结构前缀长度仍恒为 4098*4096，与分区大小无关
+        let partition_size = 238u64 * 1024 * 1024 * 1024;
+        let image = create_minimal_f2fs(partition_size);
+        assert_eq!(image.len(), 4098 * 4096);
+
+        // 结构自洽：CRC / expanded_size 不依赖分区大小
+        let mut sparse = Vec::new();
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse)
+            .unwrap();
+        let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
+        assert_eq!(img.expanded_size(), image.len() as u64);
+        img.verify_crc().unwrap();
     }
 
     #[test]

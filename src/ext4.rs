@@ -3,6 +3,18 @@
 //! 生成一个可被 Linux 内核挂载的最小 ext4 文件系统镜像，
 //! 包含有效的 superblock、group descriptors、inode table 和根目录。
 //! 支持 4096 字节块大小，单个 block group。
+//!
+//! ## 设计约束（format 大分区，如 userdata 上百 GB）
+//!
+//! 调用方 [`crate::sparse::SparseImage::write_partition_sparse`] 把本结构前缀封装为 sparse 时，
+//! 传入的 `total_size` 为 `prefix.len()`（**只刷结构块，不覆盖整个分区**）——剩余区域由 format 前的
+//! `erase` 清空为零、处于文件系统之外。因此本生成器产出的文件系统**只声明其自身结构所占的块数**
+//! （约 20 块 ≈ 80KB），而非整个分区大小；这与官方 `make_ext4fs` 把 fs 铺满分区的做法不同，却是
+//! 我们「erase + 只写结构」方案下**内部自洽**的唯一正确做法（否则 `total_blocks` 远超实际写入的
+//! 单 group 结构，会触发内核拒绝挂载）。
+//!
+//! 由于结构块数恒远小于 `BLOCKS_PER_GROUP`（32768 → 128MB），单个 block group 即可完整描述任意
+//! 分区大小的文件系统，无需多 group 布局，也无需为整个分区分配内存。
 
 /// ext4 魔数
 const EXT4_MAGIC: u16 = 0xEF53;
@@ -13,7 +25,7 @@ const BLOCK_SIZE: u64 = 4096;
 /// 块大小的对数（1024 << 2 = 4096）
 const LOG_BLOCK_SIZE: u32 = 2;
 
-/// 每个 block group 的最大块数
+/// 每个 block group 的块数（标准值；结构块数恒小于它，故始终单 group）
 const BLOCKS_PER_GROUP: u32 = 32768;
 
 /// 每个 block group 的 inode 数
@@ -33,20 +45,22 @@ const VOLUME_LABEL: &[u8] = b"fastboot-rs";
 
 /// 生成最小 ext4 文件系统的**结构前缀**（superblock / GDT / bitmap / inode table / 根目录数据块）。
 ///
-/// 该实现只分配「结构区」大小的内存（`(data_block_start+1)` 个块，约 80KB），**不**为整个分区分配
-/// `partition_size` 的内存——这是 format 大分区（如 userdata 可达上百 GB）时的关键约束：否则
-/// `vec![0u8; partition_size]` 会因分配整块分区镜像而 OOM / 极慢。
+/// 只分配「结构区」大小的内存（`used_blocks` 个块，约 80KB），**不**为整个分区分配 `partition_size`
+/// 的内存——这是 format 大分区（如 userdata 可达上百 GB）时的关键约束：否则 `vec![0u8; partition_size]`
+/// 会因分配整块分区镜像而 OOM / 极慢。
 ///
-/// 返回的 `Vec<u8>` 为结构前缀，`prefix.len()` 为 `BLOCK_SIZE` 的整数倍；剩余到 `partition_size`
-/// 的区域全为零。调用方应通过 [`crate::sparse::SparseImage::write_partition_sparse`] 把它封装成
-/// 覆盖整个分区的 sparse 后再刷写。
+/// 返回的 `Vec<u8>` 为结构前缀，`prefix.len()` 为 `BLOCK_SIZE` 的整数倍；文件系统自身声明的
+/// `total_blocks` 恰为该结构块数（约 20 块），剩余到分区末尾的区域全为零、处于文件系统之外。
 ///
-/// `partition_size`: 分区大小（字节），必须 >= 16MB
+/// `partition_size`: 分区大小（字节），仅用于最低合法性校验（分区必须至少能容纳结构区）。
 pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
-    assert!(partition_size >= 16 * 1024 * 1024, "分区太小，至少需要 16MB");
+    // 结构固定占用约 20 块（80KB）；要求分区至少能容纳结构区（留少量余量）。
+    assert!(
+        partition_size >= 20 * BLOCK_SIZE,
+        "分区太小，无法容纳 ext4 结构区（至少需 {} 字节）",
+        20 * BLOCK_SIZE
+    );
 
-    let total_blocks = (partition_size / BLOCK_SIZE) as u32;
-    let blocks_per_group = BLOCKS_PER_GROUP.min(total_blocks);
     let inodes_per_group = INODES_PER_GROUP;
 
     // 计算 inode table 占用的块数
@@ -56,6 +70,12 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     // 数据块起始位置
     let data_block_start = 1 + 1 + 1 + inode_table_blocks as u32; // block bitmap + inode bitmap + inode table
     let used_blocks = data_block_start + 1; // +1 for root dir data block
+
+    // 文件系统声明的块数 = 已用结构块 + 一小段保留空闲块（避免「0 空闲」导致挂载后被视为满盘）。
+    // 这些保留块位于结构区之后、处于文件系统之内但未被任何元数据/数据占用，磁盘上为零（format 前
+    // 的 erase 已清零），语义等价于「空闲块」。
+    let free_slack: u32 = 16;
+    let total_blocks = used_blocks + free_slack;
 
     // 只分配结构区（到根目录数据块末尾），避免为整个分区分配内存
     let structure_len = (used_blocks as u64 * BLOCK_SIZE) as usize;
@@ -81,9 +101,9 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     // s_log_cluster_size (0x1C) - 同块大小
     write_u32_le(sb, 0x1C, LOG_BLOCK_SIZE);
     // s_blocks_per_group (0x20)
-    write_u32_le(sb, 0x20, blocks_per_group);
+    write_u32_le(sb, 0x20, BLOCKS_PER_GROUP);
     // s_clusters_per_group (0x24) - 同 blocks_per_group
-    write_u32_le(sb, 0x24, blocks_per_group);
+    write_u32_le(sb, 0x24, BLOCKS_PER_GROUP);
     // s_inodes_per_group (0x28)
     write_u32_le(sb, 0x28, inodes_per_group);
     // s_mtime (0x2C) - 挂载时间
@@ -364,7 +384,8 @@ mod tests {
     fn test_create_minimal_ext4_128mb() {
         let partition_size = 128 * 1024 * 1024u64;
         let image = create_minimal_ext4(partition_size);
-        // 现在返回结构前缀（data_block_start=19 + 根目录块 1 = 20 块），而非整块分区镜像
+        // 返回结构前缀（到根目录数据块末尾）：data_block_start=19 + 根目录块 1 = 20 块，
+        // 长度 = 20*4096，不依赖分区大小。superblock 内声明的 total_blocks = 20 + 16 保留空闲 = 36。
         assert_eq!(image.len(), 20 * 4096);
 
         // 验证 superblock magic
@@ -379,6 +400,15 @@ mod tests {
             image[1024 + 0x1B],
         ]);
         assert_eq!(log_block, 2);
+
+        // 验证 superblock 声明的 total_blocks（含 16 块保留空闲）= 36
+        let s_blocks_count = u32::from_le_bytes([
+            image[1024 + 0x04],
+            image[1024 + 0x05],
+            image[1024 + 0x06],
+            image[1024 + 0x07],
+        ]);
+        assert_eq!(s_blocks_count, 36);
 
         // 验证根目录 inode
         let inode_table_start = 3 * 4096;
@@ -415,13 +445,24 @@ mod tests {
         // name 在 offset 8 (inode 4 + rec_len 2 + name_len 1 + file_type 1)
         assert_eq!(image[dir_block_start + 8], b'.'); // name = "."
 
-        // 用 write_partition_sparse 封装为覆盖整个分区的 sparse：expanded_size 应为分区大小
+        // 用 write_partition_sparse 封装（format 实际用法：total_size = prefix.len()）。
+        // expanded_size 应等于前缀长度（文件系统自身块数），而非整个分区大小——剩余分区由 erase 清零。
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, partition_size, &mut sparse)
+        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse)
             .unwrap();
         let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
-        assert_eq!(img.expanded_size(), partition_size);
+        assert_eq!(img.expanded_size(), image.len() as u64);
         img.verify_crc().unwrap(); // CRC 自洽
+
+        // 同样用超大分区验证：生成器内部一致，与分区大小无关（仍只产出 20 块结构前缀）
+        let big = create_minimal_ext4(238u64 * 1024 * 1024 * 1024);
+        assert_eq!(big.len(), 20 * 4096);
+        let mut sparse2 = Vec::new();
+        crate::sparse::SparseImage::write_partition_sparse(&big, 4096, big.len() as u64, &mut sparse2)
+            .unwrap();
+        let img2 = crate::sparse::SparseImage::parse(&sparse2).unwrap();
+        assert_eq!(img2.expanded_size(), big.len() as u64);
+        img2.verify_crc().unwrap();
     }
 
     #[test]

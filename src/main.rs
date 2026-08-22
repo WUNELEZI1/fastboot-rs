@@ -1219,14 +1219,30 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
 }
 
 /// 将槽位后缀合并进分区名（如 slot=_a, partition=boot -> boot_a）。
+/// 把槽位后缀安全追加到分区名（对齐 AOSP `--slot` 语义，参考 Gong-Mi `SlotSelection::partition_name`）。
+///
+/// 规则：
+/// - 仅给**基础 token**（`:` 之前的部分）追加 `_<slot>`，`:modifier`（如 `vendor_boot:default`）
+///   原样保留在末尾（AOSP 的 `vendor_boot:default` 不会被破坏）；
+/// - 基础 token 已带该槽位后缀（如已传 `system_b` 再补 `b`）不重复追加；
+/// - `slot` 空或 `None` 时原样返回。
 fn apply_slot(partition: &str, slot: &Option<String>) -> String {
     match slot {
         Some(s) if !s.is_empty() => {
             let s = s.trim_start_matches('_');
-            if partition.ends_with("_a") || partition.ends_with("_b") {
-                partition.to_string()
-            } else {
-                format!("{partition}_{s}")
+            // 拆分基础 token 与 :modifier，仅对基础 token 加槽位后缀
+            let (base, modifier) = match partition.split_once(':') {
+                Some((b, m)) => (b, Some(m)),
+                None => (partition, None),
+            };
+            // 基础 token 已带该槽位则不重复追加
+            if base.ends_with(&format!("_{s}")) {
+                return partition.to_string();
+            }
+            let suffixed = format!("{base}_{s}");
+            match modifier {
+                Some(m) => format!("{suffixed}:{m}"),
+                None => suffixed,
             }
         }
         _ => partition.to_string(),
@@ -1244,9 +1260,13 @@ fn resolve_partition(
     if slot.as_ref().is_some_and(|s| !s.is_empty()) {
         return apply_slot(partition, slot);
     }
-    // 分区名已带槽位（system_b / system_a）则原样返回
-    if partition.ends_with("_a") || partition.ends_with("_b") {
-        return partition.to_string();
+    // 分区名已带槽位（system_b / system_a，或带 :modifier 的 vendor_boot:default_b）则原样返回。
+    // 仅看基础 token（`:` 之前），避免把 `vendor_boot:default` 误判。
+    {
+        let base = partition.split_once(':').map(|(b, _)| b).unwrap_or(partition);
+        if base.ends_with("_a") || base.ends_with("_b") {
+            return partition.to_string();
+        }
     }
     // 未显式给槽位：查 has-slot，若为 A/B 分区则补 current-slot
     if let Ok(has) = fb.get_var(&format!("has-slot:{partition}")) {
