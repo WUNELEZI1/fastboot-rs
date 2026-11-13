@@ -54,28 +54,41 @@ const VOLUME_LABEL: &[u8] = b"fastboot-rs";
 ///
 /// `partition_size`: 分区大小（字节），仅用于最低合法性校验（分区必须至少能容纳结构区）。
 pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
-    // 结构固定占用约 20 块（80KB）；要求分区至少能容纳结构区（留少量余量）。
+    // 4096 字节块大小下，单个 block group 的元数据结构固定占用 21 个块（84KB）：
+    //   block 0      : superblock（@1024）
+    //   block 1      : Group Descriptor Table（GDT）
+    //   block 2      : block bitmap
+    //   block 3      : inode bitmap
+    //   block 4..19  : inode table（16 块）
+    //   block 20     : 根目录数据块
+    // 要求分区至少能容纳结构区（留少量余量）。
     assert!(
-        partition_size >= 20 * BLOCK_SIZE,
+        partition_size >= 21 * BLOCK_SIZE,
         "分区太小，无法容纳 ext4 结构区（至少需 {} 字节）",
-        20 * BLOCK_SIZE
+        21 * BLOCK_SIZE
     );
 
     let inodes_per_group = INODES_PER_GROUP;
 
     // 计算 inode table 占用的块数
     let inode_table_blocks =
-        (inodes_per_group as u64 * INODE_SIZE as u64).div_ceil(BLOCK_SIZE);
+        (inodes_per_group as u64 * INODE_SIZE as u64).div_ceil(BLOCK_SIZE); // 16
 
-    // 数据块起始位置
-    let data_block_start = 1 + 1 + 1 + inode_table_blocks as u32; // block bitmap + inode bitmap + inode table
-    let used_blocks = data_block_start + 1; // +1 for root dir data block
+    // 块号布局（4096 字节块，block 编号从 0 起）。旧实现把 GDT 写在偏移 2048（那是 1KiB 块布局下
+    // 的位置），导致内核 / e2fsck 按 4096 块布局在 block 1 处读到的是 bitmap 而非 GDT，报
+    // "Corrupt group descriptor: bad block for block bitmap"。此处严格按 4096 块布局顺移一块。
+    let gdt_blk: u32 = 1;
+    let block_bitmap_blk: u32 = 2;
+    let inode_bitmap_blk: u32 = 3;
+    let inode_table_blk: u32 = 4;
+    let root_dir_blk = inode_table_blk + inode_table_blocks as u32; // 20
+    let used_blocks = root_dir_blk + 1; // 21
 
     // 文件系统声明的块数 = 已用结构块 + 一小段保留空闲块（避免「0 空闲」导致挂载后被视为满盘）。
     // 这些保留块位于结构区之后、处于文件系统之内但未被任何元数据/数据占用，磁盘上为零（format 前
     // 的 erase 已清零），语义等价于「空闲块」。
     let free_slack: u32 = 16;
-    let total_blocks = used_blocks + free_slack;
+    let total_blocks = used_blocks + free_slack; // 37
 
     // 只分配结构区（到根目录数据块末尾），避免为整个分区分配内存
     let structure_len = (used_blocks as u64 * BLOCK_SIZE) as usize;
@@ -92,8 +105,8 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     write_u32_le(sb, 0x08, 0);
     // s_free_blocks_count_lo (0x0C)
     write_u32_le(sb, 0x0C, total_blocks - used_blocks);
-    // s_free_inodes_count (0x10)
-    write_u32_le(sb, 0x10, inodes_per_group - 1); // 只有根目录 inode 已用
+    // s_free_inodes_count (0x10): inode 1..10 为保留 inode（已用），故空闲 = 256 - 10 = 246。
+    write_u32_le(sb, 0x10, inodes_per_group - 10);
     // s_first_data_block (0x14) - 对于 4096 块大小，为 0
     write_u32_le(sb, 0x14, 0);
     // s_log_block_size (0x18) - 4096 = 1024 << 2
@@ -143,8 +156,11 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     write_u16_le(sb, 0x5A, 0);
     // s_feature_compat (0x5C)
     write_u32_le(sb, 0x5C, 0);
-    // s_feature_incompat (0x60) - FILETYPE | FLEX_BG
-    write_u32_le(sb, 0x60, 0x42); // 0x2 (FILETYPE) | 0x40 (FLEX_BG)
+    // s_feature_incompat (0x60): 仅 FILETYPE(0x2)。
+    // 旧代码写 0x42 并称其为 FLEX_BG，但 0x40 实为 INCOMPAT_EXTENTS；且根目录 inode 使用的是传统
+    // i_block[] 直接块映射、i_flags=0、无 extent tree 头（magic 0xF30A），与 EXTENTS 声明矛盾。
+    // 去掉误声明的位，仅保留目录项携带文件类型（被根目录条目用到）。
+    write_u32_le(sb, 0x60, 0x2);
     // s_feature_ro_compat (0x64)
     write_u32_le(sb, 0x64, 0);
     // s_uuid (0x68) - 16 字节 UUID
@@ -202,19 +218,20 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     // s_jnl_blocks (0x10A) - 17 * 4 字节
     // 保持为零
 
-    // ==================== Group Descriptors (偏移 2048 字节) ====================
-    let gdt = &mut image[2048..2080];
+    // ==================== Group Descriptors (block 1, 偏移 4096) ====================
+    let gdt = &mut image[(gdt_blk as usize) * BLOCK_SIZE as usize
+        .. (gdt_blk as usize) * BLOCK_SIZE as usize + 32];
 
     // bg_block_bitmap_lo (0x00)
-    write_u32_le(gdt, 0x00, 1);
+    write_u32_le(gdt, 0x00, block_bitmap_blk);
     // bg_inode_bitmap_lo (0x04)
-    write_u32_le(gdt, 0x04, 2);
+    write_u32_le(gdt, 0x04, inode_bitmap_blk);
     // bg_inode_table_lo (0x08)
-    write_u32_le(gdt, 0x08, 3);
+    write_u32_le(gdt, 0x08, inode_table_blk);
     // bg_free_blocks_count_lo (0x0C)
     write_u16_le(gdt, 0x0C, (total_blocks - used_blocks) as u16);
-    // bg_free_inodes_count_lo (0x0E)
-    write_u16_le(gdt, 0x0E, (inodes_per_group - 1) as u16);
+    // bg_free_inodes_count_lo (0x0E): 同 s_free_inodes_count = 246
+    write_u16_le(gdt, 0x0E, (inodes_per_group - 10) as u16);
     // bg_used_dirs_count_lo (0x10)
     write_u16_le(gdt, 0x10, 1);
     // bg_flags (0x12)
@@ -225,30 +242,46 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     write_u16_le(gdt, 0x18, 0);
     // bg_inode_bitmap_csum_lo (0x1A)
     write_u16_le(gdt, 0x1A, 0);
-    // bg_itable_unused_lo (0x1C)
-    write_u16_le(gdt, 0x1C, (inodes_per_group - 1) as u16);
+    // bg_itable_unused_lo (0x1C): 已用 inode 数 = 保留 10（inode 1..10，含根目录 inode 2）+ 无额外
+    // 用户 inode；与 s_free_inodes_count(246) 自洽。
+    write_u16_le(gdt, 0x1C, (inodes_per_group - 10) as u16);
     // bg_checksum (0x1E)
     write_u16_le(gdt, 0x1E, 0);
 
-    // ==================== Block Bitmap (Block 1) ====================
-    let block_bitmap_start = BLOCK_SIZE as usize;
-    // 标记前 used_blocks 个块为已用 (1)
+    // ==================== Block Bitmap (block 2) ====================
+    let block_bitmap_start = (block_bitmap_blk as usize) * BLOCK_SIZE as usize;
+    // 标记前 used_blocks 个块为已用 (1)；block 0(superblock)..block 20(根目录) 全部已用。
     for i in 0..used_blocks as usize {
         let byte_idx = block_bitmap_start + i / 8;
         let bit_idx = i % 8;
         image[byte_idx] |= 1 << bit_idx;
     }
+    // 每组边界外（[total_blocks, s_blocks_per_group)）的位必须置 1，否则 e2fsck 报
+    // "Padding at end of block bitmap is not set"。
+    for i in total_blocks as usize..BLOCKS_PER_GROUP as usize {
+        let byte_idx = block_bitmap_start + i / 8;
+        let bit_idx = i % 8;
+        image[byte_idx] |= 1 << bit_idx;
+    }
 
-    // ==================== Inode Bitmap (Block 2) ====================
-    let inode_bitmap_start = (2 * BLOCK_SIZE) as usize;
-    // 标记 inode 2 (root) 为已用；inode 编号从 1 开始，故 inode 2 对应 bit 1。
-    // 仅标记根目录这一已分配 inode，与 superblock / GDT 的「free_inodes = inodes_per_group - 1」
-    // （即仅 inode 2 已用）保持一致——此前误写 0x06 会把 inode 3 也标记为已用，导致位图与
-    // 空闲 inode 计数不一致，内核挂载 / fsck 可能报错。
-    image[inode_bitmap_start] |= 0x02; // bit 1 = inode 2 (root) 已用
+    // ==================== Inode Bitmap (block 3) ====================
+    let inode_bitmap_start = (inode_bitmap_blk as usize) * BLOCK_SIZE as usize;
+    // inode 编号从 1 开始；inode 1..10 为保留 inode，必须标记为已用（bit 0..9），其余未用 inode
+    // 的位保持 0。这样 s_free_inodes_count = 256 - 10 = 246 与位图完全一致（不再是「只有 inode 2」）。
+    // 超出 s_inodes_per_group 的位（padding）置 1，与 block bitmap 同口径。
+    for i in 0..10 {
+        let byte_idx = inode_bitmap_start + i / 8;
+        let bit_idx = i % 8;
+        image[byte_idx] |= 1 << bit_idx;
+    }
+    for i in INODES_PER_GROUP as usize..BLOCKS_PER_GROUP as usize {
+        let byte_idx = inode_bitmap_start + i / 8;
+        let bit_idx = i % 8;
+        image[byte_idx] |= 1 << bit_idx;
+    }
 
-    // ==================== Inode Table (Block 3 开始) ====================
-    let inode_table_start = (3 * BLOCK_SIZE) as usize;
+    // ==================== Inode Table (block 4 开始) ====================
+    let inode_table_start = (inode_table_blk as usize) * BLOCK_SIZE as usize;
 
     // 每个 inode 256 字节，inode 编号从 1 开始
     // inode 1: bad block inode (保留，可保持为零)
@@ -282,8 +315,8 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     write_u32_le(root_inode, 0x20, 0);
     // i_osd1 (0x24)
     write_u32_le(root_inode, 0x24, 0);
-    // i_block[0] (0x28): 指向数据块 11
-    write_u32_le(root_inode, 0x28, data_block_start);
+    // i_block[0] (0x28): 指向根目录数据块 20
+    write_u32_le(root_inode, 0x28, root_dir_blk);
     // i_block[1..15] 保持为零
     // i_generation (0x64)
     write_u32_le(root_inode, 0x64, 0);
@@ -298,16 +331,15 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     // i_extra_isize (0x76): 扩展 inode 大小
     write_u16_le(root_inode, 0x76, 0);
 
-    // ==================== 根目录数据块 (Block data_block_start) ====================
-    let dir_block_start = (data_block_start as u64 * BLOCK_SIZE) as usize;
+    // ==================== 根目录数据块 (block root_dir_blk = 20) ====================
+    let dir_block_start = (root_dir_blk as u64 * BLOCK_SIZE) as usize;
     let dir_block = &mut image[dir_block_start..dir_block_start + BLOCK_SIZE as usize];
 
-    let mut offset = 0;
+    let mut offset = 0usize;
 
     // 条目 ".": inode=2, type=dir
-    // ext4_dir_entry: inode(4) + rec_len(2) + name_len(1) + file_type(1) + name
-    let _entry1_size = 4 + 2 + 1 + 1 + 1; // = 9, padded to 12
-    let entry1_rec_len = 12u16;
+    // ext4_dir_entry: inode(4) + rec_len(2) + name_len(1) + file_type(1) + name(1)
+    let entry1_rec_len = 12u16; // 4+2+1+1+1 = 9，按 4 字节对齐到 12
     write_u32_le(dir_block, offset, ROOT_INODE);
     offset += 4;
     write_u16_le(dir_block, offset, entry1_rec_len);
@@ -317,9 +349,10 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     write_u8(dir_block, offset, FILE_TYPE_DIR); // file_type = 2 (dir)
     offset += 1;
     dir_block[offset] = b'.';
-    offset += 1;
+    // 条目以 rec_len 对齐：下一个条目必须落在 entry1_rec_len 边界（12），中间 padding 保持 0。
+    offset = entry1_rec_len as usize;
 
-    // 条目 "..": inode=2, type=dir, 最后一个条目填满剩余空间
+    // 条目 "..": inode=2, type=dir，最后一个条目填满剩余空间（rec_len = 块大小 - 12）
     let entry2_rec_len = (BLOCK_SIZE as u16) - entry1_rec_len;
     write_u32_le(dir_block, offset, ROOT_INODE);
     offset += 4;
@@ -347,19 +380,15 @@ fn superblock_checksum(_sb: &[u8]) -> u32 {
 /// 从字符串解析 u64，按**十六进制**语义解析（支持可选 `0x`/`0X` 前缀）。
 ///
 /// 设备 `partition-size:<part>` 变量在多数 bootloader（含 MediaTek LK）下返回的是**无 `0x`
-/// 前缀的十六进制**（如 `1a638f8000`），而官方 fastboot 会自行补 `0x` 前缀后输出。
-/// 因此这里对无前缀字符串也按十六进制解析（`u64::from_str_radix(s, 16)` 对纯数字串同样
-/// 返回正确的 hex 值），仅当它不含十六进制字符时才回退十进制，兼顾二者。
+/// 前缀的十六进制**（如 `1a638f8000`）。`u64::from_str_radix(s, 16)` 对纯数字串同样返回正确的
+/// hex 值（如 `"80000"` → `0x80000`），因此无需十进制回退。旧实现里那个 `Err(_) => s.parse()`
+/// 分支是死代码：任何只含 `0-9` 的串都不会触发 `Err`，而含非 hex 字符的串走到这里也必然失败。
 pub fn parse_u64_hex(s: &str) -> Result<u64, std::num::ParseIntError> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u64::from_str_radix(hex, 16);
     }
-    match u64::from_str_radix(s, 16) {
-        Ok(v) => Ok(v),
-        // 字符串不含十六进制字符（如纯十进制 "80000" 仍被 hex 解析为 0x80000，故此处仅兜底）
-        Err(_) => s.parse(),
-    }
+    u64::from_str_radix(s, 16)
 }
 
 // ==================== 小端写入辅助函数 ====================
@@ -386,9 +415,9 @@ mod tests {
     fn test_create_minimal_ext4_128mb() {
         let partition_size = 128 * 1024 * 1024u64;
         let image = create_minimal_ext4(partition_size);
-        // 返回结构前缀（到根目录数据块末尾）：data_block_start=19 + 根目录块 1 = 20 块，
-        // 长度 = 20*4096，不依赖分区大小。superblock 内声明的 total_blocks = 20 + 16 保留空闲 = 36。
-        assert_eq!(image.len(), 20 * 4096);
+        // 返回结构前缀（到根目录数据块末尾）：root_dir_blk=20 + 根目录块 1 = 21 块，
+        // 长度 = 21*4096，不依赖分区大小。superblock 内声明的 total_blocks = 21 + 16 保留空闲 = 37。
+        assert_eq!(image.len(), 21 * 4096);
 
         // 验证 superblock magic
         let magic = u16::from_le_bytes([image[1024 + 0x38], image[1024 + 0x39]]);
@@ -403,31 +432,35 @@ mod tests {
         ]);
         assert_eq!(log_block, 2);
 
-        // 验证 superblock 声明的 total_blocks（含 16 块保留空闲）= 36
+        // 验证 superblock 声明的 total_blocks（含 16 块保留空闲）= 37
         let s_blocks_count = u32::from_le_bytes([
             image[1024 + 0x04],
             image[1024 + 0x05],
             image[1024 + 0x06],
             image[1024 + 0x07],
         ]);
-        assert_eq!(s_blocks_count, 36);
+        assert_eq!(s_blocks_count, 37);
 
-        // 验证 inode 位图：仅 inode 2（根目录）标记为已用，与 superblock/GDT 的
-        // free_inodes = inodes_per_group - 1（仅 1 个已用 inode）严格一致。
-        // inode 编号从 1 开始：bit 0 = inode 1，bit 1 = inode 2。故已用位图应恰好为 0x02（bit 1）。
-        let inode_bitmap = image[2 * 4096]; // inode bitmap 在 block 2
-        assert_eq!(inode_bitmap, 0x02, "inode 位图应仅标记 inode 2 已用（0x02），与空闲计数一致");
-        // 空闲 inode 计数（superblock 0x10）= inodes_per_group - 1 = 255
+        // 验证 inode 位图：inode 1..10 为保留 inode（bit 0..9 = 0x3FF），其余未用 inode 位为 0，
+        // 与 superblock/GDT 的 free_inodes = inodes_per_group - 10 = 246 一致。inode bitmap 在 block 3。
+        let inode_bitmap_lo = image[3 * 4096]; // inode bitmap 在 block 3
+        let inode_bitmap_hi = image[3 * 4096 + 1];
+        assert_eq!(
+            u16::from_le_bytes([inode_bitmap_lo, inode_bitmap_hi]),
+            0x3FF,
+            "inode 位图低 16 位应标记 inode 1..10 已用（0x3FF），与空闲计数一致"
+        );
+        // 空闲 inode 计数（superblock 0x10）= inodes_per_group - 10 = 246
         let s_free_inodes = u32::from_le_bytes([
             image[1024 + 0x10],
             image[1024 + 0x11],
             image[1024 + 0x12],
             image[1024 + 0x13],
         ]);
-        assert_eq!(s_free_inodes, INODES_PER_GROUP - 1);
+        assert_eq!(s_free_inodes, INODES_PER_GROUP - 10);
 
-        // 验证根目录 inode
-        let inode_table_start = 3 * 4096;
+        // 验证根目录 inode（inode table 在 block 4）
+        let inode_table_start = 4 * 4096;
         let root_inode_off = inode_table_start + 256;
         let i_mode = u16::from_le_bytes([
             image[root_inode_off],
@@ -437,7 +470,7 @@ mod tests {
 
         // 验证根目录数据块位置
         // inode_table_blocks = (256 * 256 + 4095) / 4096 = 16
-        // data_block_start = 1 + 1 + 1 + 16 = 19
+        // gdt=1, block bitmap=2, inode bitmap=3, inode table=4..19, root dir=20
         // 验证 inode 指向正确的数据块
         let i_block0 = u32::from_le_bytes([
             image[root_inode_off + 0x28],
@@ -445,10 +478,10 @@ mod tests {
             image[root_inode_off + 0x2A],
             image[root_inode_off + 0x2B],
         ]);
-        assert_eq!(i_block0, 19); // data_block_start = 19
+        assert_eq!(i_block0, 20); // root_dir_blk = 20
 
         // 验证根目录数据块
-        let dir_block_start = 19 * 4096;
+        let dir_block_start = 20 * 4096;
         let inode = u32::from_le_bytes([
             image[dir_block_start],
             image[dir_block_start + 1],
@@ -470,9 +503,9 @@ mod tests {
         assert_eq!(img.expanded_size(), image.len() as u64);
         img.verify_crc().unwrap(); // CRC 自洽
 
-        // 同样用超大分区验证：生成器内部一致，与分区大小无关（仍只产出 20 块结构前缀）
+        // 同样用超大分区验证：生成器内部一致，与分区大小无关（仍只产出 21 块结构前缀）
         let big = create_minimal_ext4(238u64 * 1024 * 1024 * 1024);
-        assert_eq!(big.len(), 20 * 4096);
+        assert_eq!(big.len(), 21 * 4096);
         let mut sparse2 = Vec::new();
         crate::sparse::SparseImage::write_partition_sparse(&big, 4096, big.len() as u64, &mut sparse2, true)
             .unwrap();

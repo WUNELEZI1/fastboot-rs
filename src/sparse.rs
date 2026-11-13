@@ -232,10 +232,14 @@ impl<'a> SparseImage<'a> {
         }
         let mut pieces: Vec<Vec<u8>> = Vec::new();
         let mut cur: Vec<&ChunkMeta> = Vec::new();
-        // 当前片的 packed 字节预算：文件头 + 末尾 CRC chunk 头 + 4 字节
-        let mut cur_bytes = FILE_HDR_SIZE as usize + CHUNK_HDR_SIZE as usize + 4;
         let mut cur_start_block = 0u64; // 该片起始绝对块号
         let mut cur_end_block = 0u64; // 该片已含块的绝对末尾
+        // 当前片的 packed 字节预算：文件头 + 末尾 CRC chunk 头 + 4 字节。
+        // 非首片（cur_start_block>0）时，build_piece 会在开头额外写入一个 DONT_CARE
+        // 空洞 chunk 头（见 `hole`），必须把它的 CHUNK_HDR_SIZE 计入预算，否则分片可能超出
+        // max_download_size 最多 12 字节。旧实现把该开销写在 `!cur.is_empty()` 分支里，使
+        // 其恒为 0，属于死代码。
+        let mut cur_bytes = piece_budget(cur_start_block);
 
         for m in &self.chunks {
             if m.ty == CHUNK_CRC32 {
@@ -248,14 +252,11 @@ impl<'a> SparseImage<'a> {
                 return Err(SparseError::BadChunk);
             }
             let blocks = (m.bytes / bs) as u64;
-            // 非首片的空洞 DONT_CARE 也占一个 chunk 头
-            let hole_cost =
-                if cur.is_empty() && cur_start_block > 0 { CHUNK_HDR_SIZE as usize } else { 0 };
-            if !cur.is_empty() && cur_bytes + hole_cost + packed > max_bytes {
+            if !cur.is_empty() && cur_bytes + packed > max_bytes {
                 pieces.push(build_piece(self.data, &cur, cur_start_block, cur_end_block, self.blk_size)?);
                 cur.clear();
-                cur_bytes = FILE_HDR_SIZE as usize + CHUNK_HDR_SIZE as usize + 4;
                 cur_start_block = cur_end_block;
+                cur_bytes = piece_budget(cur_start_block);
             }
             cur.push(m);
             cur_bytes += packed;
@@ -512,6 +513,19 @@ fn chunk_packed_len(m: &ChunkMeta) -> usize {
         CHUNK_DONT_CARE => CHUNK_HDR_SIZE as usize,
         _ => CHUNK_HDR_SIZE as usize,
     }
+}
+
+/// 计算单片 sparse 的初始 packed 字节预算。
+///
+/// 预算包含：文件头（`FILE_HDR_SIZE`）+ 末尾 CRC32 chunk 头（`CHUNK_HDR_SIZE`）+ 4 字节 CRC
+/// 校验值。当该片非首片（`start_block > 0`）时，`build_piece` 会在开头额外写入一个 DONT_CARE
+/// 空洞 chunk 头，因此还需预留一个 `CHUNK_HDR_SIZE`。
+fn piece_budget(start_block: u64) -> usize {
+    let mut b = FILE_HDR_SIZE as usize + CHUNK_HDR_SIZE as usize + 4;
+    if start_block > 0 {
+        b += CHUNK_HDR_SIZE as usize;
+    }
+    b
 }
 
 /// 组装一个 sparse 分片：文件头 + 起始空洞 DONT_CARE（若非首片）+ 数据 chunk + CRC32 chunk。
