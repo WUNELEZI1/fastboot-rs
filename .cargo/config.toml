@@ -1,3 +1,4 @@
 [build]
-# 仅 64 位（x86_64）。用户仅需 Windows 64 位，体积最小、速度最快。
+# 仅 Windows：默认 64 位（x86_64）。构建 32 位时执行：
+#   cargo build --release --target i686-pc-windows-msvc
 target = "x86_64-pc-windows-msvc"

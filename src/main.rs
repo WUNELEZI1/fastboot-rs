@@ -8,7 +8,7 @@
 
 /// 提前返回错误：`bail!("fmt", args...)`（自实现，替代 `anyhow::bail!`）。
 ///
-/// 定义于 crate 根，故对整个 crate（含 `winusb.rs` 等子模块）可见，无需 `use`。
+/// 定义于 crate 根，故对整个 crate（含 `usb` 等子模块）可见，无需 `use`。
 macro_rules! bail {
     ($($arg:tt)*) => {
         return ::core::result::Result::Err($crate::error::Error::msg(::std::format!($($arg)*)))
@@ -27,7 +27,7 @@ mod ext4;
 mod f2fs;
 mod progress;
 mod sparse;
-mod winusb;
+mod usb;
 
 use std::fs;
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ use std::time::Instant;
 
 use crate::error::Result;
 use progress::Progress;
-use winusb::{ResponseLine, WinUsbFastbootClient};
+use usb::{ResponseLine, WinUsbFastbootClient};
 
 /// 设备命令分发使用的客户端类型（Windows WinUSB 后端）。
 type FastbootClient = WinUsbFastbootClient;
@@ -56,11 +56,14 @@ Usage: fastboot-rs [OPTIONS] <COMMAND>
 Commands:
   devices                               列出已连接的 Fastboot 设备
   getvar <name>                         获取设备变量（getvar all 列出全部）
-  flash <partition> <image>             刷写分区（支持 sparse 镜像）
+  flash <partition> [<image>]           刷写分区（支持 sparse 镜像；省略镜像时从
+                                         镜像目录读取 <partition>.img）
   erase <partition>                     擦除分区
   format <partition> [<fs-type>]        格式化分区（生成最小 ext4/f2fs 镜像）
   boot <kernel> [<ramdisk>]             下载内核到设备 buffer 并启动（不刷写）
   stage <file>                          把文件下载到设备 buffer（不刷写/不启动）
+  append <file>                         stage 的同义命令（下载到设备 buffer）
+  get_staged <file>                     将设备 buffer 读回本地文件（stage 反向）
   upload <partition> [<file>]           读取分区内容到本地文件（默认 <partition>.img）
   fetch <partition> [<file>]            upload 的别名
   reboot [<mode>]                       重启（mode: bootloader/recovery/fastboot/fastbootd）
@@ -87,7 +90,8 @@ Commands:
   flashall                              刷写镜像目录下全部分区（boot/system/vendor 等，
                                          按官方顺序；目录由 -p 或 $ANDROID_PRODUCT_OUT 指定）
   update-super <super.img>              下载 super 镜像并刷写 super 分区
-  gsi <gsi.img>                         安装 GSI（fastbootd 模式）
+  gsi wipe|flash [<partition>] <img>    安装/清理 GSI（fastbootd 模式）
+  wipe [<partition>]                    擦除用户数据（等价 -w）；带分区则仅擦除该分区
   snapshot-update <cancel|merge>        管理 snapshot 更新（fastbootd 模式）
   signature <file>                      安装 256 字节签名（vbmeta 签名用）
   version                               显示版本
@@ -256,10 +260,10 @@ fn run() -> Result<i32> {
         "getvar" | "flash" | "erase" | "format" | "reboot" | "reboot-bootloader"
         | "reboot-recovery" | "reboot-fastboot" | "continue" | "powerdown" | "set-active" | "set_active"
         | "flashing" | "oem" | "delete-logical-partition" | "resize-logical-partition"
-        | "create-logical-partition" | "boot" | "stage" | "upload" | "fetch"
+        | "create-logical-partition" | "boot" | "stage" | "append" | "upload" | "fetch" | "get_staged"
         | "wait-for-device" | "wait-for-bootloader" | "wait-for-fastboot" | "wait-for-fastbootd"
         | "wait-for-recovery" | "wait-for-disconnect"
-        | "flashall" | "update-super" | "gsi" | "snapshot-update" | "signature" => {}
+        | "flashall" | "update-super" | "gsi" | "snapshot-update" | "signature" | "wipe" => {}
         _ => {
             eprintln!("未知命令: {sub}");
             eprintln!("（使用 --help 查看可用命令）");
@@ -267,7 +271,7 @@ fn run() -> Result<i32> {
         }
     }
 
-    winusb::set_debug(debug);
+    usb::set_debug(debug);
 
     // wait-for-* 系列：设备可能尚未出现，先做状态等待（无限，Ctrl-C 中断），再走正常流程。
     // wait-for-disconnect 等设备消失后直接返回，无需连接。
@@ -348,8 +352,8 @@ fn missing(flag: &str, what: &str) -> ! {
 fn is_command_word(w: &str) -> bool {
     matches!(
         w,
-        "devices" | "getvar" | "flash" | "erase" | "format" | "boot" | "stage" | "upload"
-            | "fetch" | "reboot" | "reboot-bootloader" | "reboot-recovery" | "reboot-fastboot"
+        "devices" | "getvar" | "flash" | "erase" | "format" | "boot" | "stage" | "append" | "upload"
+            | "fetch" | "get_staged" | "wipe" | "reboot" | "reboot-bootloader" | "reboot-recovery" | "reboot-fastboot"
             | "continue" | "powerdown" | "set-active" | "set_active" | "flashing" | "oem"
             | "create-logical-partition" | "delete-logical-partition" | "resize-logical-partition"
             | "wait-for-device" | "wait-for-bootloader" | "wait-for-fastboot"
@@ -391,14 +395,34 @@ fn dispatch(
         }
         "flash" => {
             let partition = rest.first().ok_or_else(|| anyhow!("flash 缺少分区名"))?;
-            let image = rest.get(1).ok_or_else(|| anyhow!("flash 缺少镜像路径"))?;
             let target = resolve_partition(fb, partition, slot);
+            // 官方 fastboot 允许 `flash <partition>` 省略镜像路径：此时从镜像目录
+            // （`-p` → `$ANDROID_PRODUCT_OUT` → 当前目录）读取 `<partition>.img`。
+            let image_path = match rest.get(1) {
+                Some(p) => PathBuf::from(p.as_str()),
+                None => {
+                    let dir = if let Some(p) = opts.product {
+                        PathBuf::from(p.as_str())
+                    } else if let Ok(out) = std::env::var("ANDROID_PRODUCT_OUT") {
+                        PathBuf::from(out)
+                    } else {
+                        PathBuf::from(".")
+                    };
+                    let guessed = dir.join(format!("{partition}.img"));
+                    if !guessed.is_file() {
+                        bail!(
+                            "flash 省略镜像路径时需在镜像目录找到 {guessed:?}（用 -p/--product 指定目录，或显式给出镜像路径）"
+                        );
+                    }
+                    guessed
+                }
+            };
             // -S/--sparse-limit：官方用于限制 sparse 分片大小。本工具已按设备 max-download-size
             // 自动整包/分片，-S 作为显式覆盖提示（不改变自动行为，避免误用）。
             if let Some(s) = &opts.sparse_limit {
                 eprintln!("提示: 已收到 -S/--sparse-limit {s}，本工具按设备 max-download-size 自动分片，忽略该值。");
             }
-            flash_partition(fb, &target, &PathBuf::from(image.as_str()), start_total)?;
+            flash_partition(fb, &target, &image_path, start_total)?;
         }
         "format" => {
             let partition = rest.first().ok_or_else(|| anyhow!("format 缺少分区名"))?;
@@ -588,9 +612,11 @@ fn dispatch(
                 }
             }
         }
-        // 把数据下载到设备 buffer（不 flash、不 boot）。用于需要手动后续操作的场景。
-        "stage" => {
-            let file = rest.first().ok_or_else(|| anyhow!("stage 缺少文件路径"))?;
+        // 把数据下载到设备 buffer（不 flash、不 boot）。`append` 与 `stage` 等价：
+        // 两者从主机视角都是「下载数据到设备 buffer」，区别仅在于设备是否覆盖/追加，
+        // 由设备端实现决定（AOSP fastboot 把 append 当作 stage 的同义命令）。
+        "stage" | "append" => {
+            let file = rest.first().ok_or_else(|| anyhow!("{sub} 缺少文件路径"))?;
             let data = fs::read(file).map_err(|e| anyhow!("读取文件失败: {e}"))?;
             let start = Instant::now();
             match fb.download(&data, None) {
@@ -603,6 +629,58 @@ fn dispatch(
                     eprintln!("fastboot: error: Command failed");
                     process::exit(1);
                 }
+            }
+        }
+        // 读取设备 stage buffer 到本地文件（与 `stage` 反向：把已上传到设备 buffer 的
+        // 数据读回本地）。fastbootd 常用它回读刚刚 stage 的内容以校验。
+        "get_staged" => {
+            let out_file = rest
+                .first()
+                .map(|s| PathBuf::from(s.as_str()))
+                .unwrap_or_else(|| PathBuf::from("staged.img"));
+            let start = Instant::now();
+            let mut f = match fs::File::create(&out_file) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("FAILED (本地创建 {out_file:?}: {e})");
+                    process::exit(1);
+                }
+            };
+            match fb.get_staged_to_file(&mut f) {
+                Ok(size) => {
+                    println!("Got staged ({size} bytes) to {out_file:?}");
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // 擦除用户数据（等价于 `-w` 标志）：format userdata + erase metadata/md_udc/cache。
+        // 也可 `wipe <partition>` 仅擦除/格式化指定分区（best-effort）。
+        "wipe" => {
+            match rest.first() {
+                Some(partition) => {
+                    let target = resolve_partition(fb, partition, slot);
+                    let start = Instant::now();
+                    let p = Progress::spinner(&format!("正在擦除 {target}"));
+                    match fb.format_partition(&target, None) {
+                        Ok(()) => {
+                            p.finish();
+                            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                        }
+                        Err(e) => {
+                            p.finish();
+                            eprintln!("FAILED (remote: '{e}')");
+                            process::exit(1);
+                        }
+                    }
+                }
+                None => do_wipe(fb, start_total)?,
             }
         }
         // 读取分区内容到文件（upload/fetch 别名）。
@@ -669,20 +747,61 @@ fn dispatch(
                 }
             }
         }
-        // gsi <gsi.img>：下载 GSI 镜像并发送 gsi 命令（fastbootd）。
+        // gsi 子命令（fastbootd）：
+        //   gsi wipe                      清空设备 GSI 安装状态（发送 gsi:wipe）
+        //   gsi flash [<partition>] <img> 下载 GSI 镜像并发送 gsi:flash[:partition]
+        //   gsi <img>                     旧写法兼容：下载并发送 gsi（= gsi flash 无分区）
         "gsi" => {
-            let image = rest.first().ok_or_else(|| anyhow!("gsi 缺少 GSI 镜像路径"))?;
-            let data = fs::read(image).map_err(|e| anyhow!("读取 GSI 镜像失败: {e}"))?;
             let start = Instant::now();
-            match fb.gsi(&data) {
-                Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
-                    println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            match rest.first().map(|s| s.as_str()) {
+                Some("wipe") => match fb.gsi_wipe() {
+                    Ok(()) => {
+                        println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                        println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                    }
+                    Err(e) => {
+                        eprintln!("FAILED (remote: '{e}')");
+                        eprintln!("fastboot: error: Command failed");
+                        process::exit(1);
+                    }
+                },
+                Some("flash") => {
+                    let image = rest.get(1).ok_or_else(|| anyhow!("gsi flash 缺少 GSI 镜像路径"))?;
+                    let partition = rest.get(2).map(|s| s.as_str());
+                    let data = fs::read(image).map_err(|e| anyhow!("读取 GSI 镜像失败: {e}"))?;
+                    fb.download(&data, None)?;
+                    let cmd = format!(
+                        "gsi:flash{}",
+                        partition.map(|p| format!(":{p}")).unwrap_or_default()
+                    );
+                    match fb.run_cmd_check(&cmd) {
+                        Ok(()) => {
+                            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                        }
+                        Err(e) => {
+                            eprintln!("FAILED (remote: '{e}')");
+                            eprintln!("fastboot: error: Command failed");
+                            process::exit(1);
+                        }
+                    }
                 }
-                Err(e) => {
-                    eprintln!("FAILED (remote: '{e}')");
-                    eprintln!("fastboot: error: Command failed");
-                    process::exit(1);
+                _ => {
+                    let image = rest.first().ok_or_else(|| {
+                        anyhow!("gsi 缺少参数：gsi wipe | gsi flash [<partition>] <img> | gsi <img>")
+                    })?;
+                    let data = fs::read(image).map_err(|e| anyhow!("读取 GSI 镜像失败: {e}"))?;
+                    match fb.gsi(&data) {
+                        Ok(()) => {
+                            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+                        }
+                        Err(e) => {
+                            eprintln!("FAILED (remote: '{e}')");
+                            eprintln!("fastboot: error: Command failed");
+                            process::exit(1);
+                        }
+                    }
                 }
             }
         }
@@ -800,7 +919,7 @@ fn is_already_fastbootd(fb: &mut FastbootClient) -> bool {
 /// 若设备实际进了 Android（未切换），则改用 `adb reboot fastboot` 进入 fastbootd。
 fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     // 提示仅调试模式输出：非调试时不向 stderr 打印任何提示。
-    if !winusb::is_debug() {
+    if !usb::is_debug() {
         return;
     }
     if is_already_fastbootd(fb) {
@@ -911,12 +1030,12 @@ fn flash_partition(
     let p = Progress::new(&format!("正在刷写 {partition}"), total);
     let start_cmd = Instant::now();
     // 超大 sparse 分片时输出官方风格 "Sending sparse N/M (KB)" / "Writing '<part>'"
-    let mut piece_cb = |stage: winusb::PieceStage, idx: usize, n: usize, data: usize| {
+    let mut piece_cb = |stage: usb::PieceStage, idx: usize, n: usize, data: usize| {
         match stage {
-            winusb::PieceStage::Sending => {
+            usb::PieceStage::Sending => {
                 println!("Sending sparse '{partition}' {idx}/{n} ({} KB)", data / 1024);
             }
-            winusb::PieceStage::Written => {
+            usb::PieceStage::Written => {
                 println!("Writing '{partition}' OKAY [{:7.3}s]", data as f64 / 1000.0);
             }
         }
@@ -1091,12 +1210,12 @@ fn flash_image(
     let total = compute_flash_total(data);
     let p = Progress::new(&format!("正在刷写 {partition}"), total);
     let start_cmd = Instant::now();
-    let mut piece_cb = |stage: winusb::PieceStage, idx: usize, n: usize, d: usize| {
+    let mut piece_cb = |stage: usb::PieceStage, idx: usize, n: usize, d: usize| {
         match stage {
-            winusb::PieceStage::Sending => {
+            usb::PieceStage::Sending => {
                 println!("Sending sparse '{partition}' {idx}/{n} ({} KB)", d / 1024);
             }
-            winusb::PieceStage::Written => {
+            usb::PieceStage::Written => {
                 println!("Writing '{partition}' OKAY [{:7.3}s]", d as f64 / 1000.0);
             }
         }
