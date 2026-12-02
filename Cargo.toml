@@ -9,6 +9,10 @@ edition = "2024"
 # erofs / boot / super / gpt / payload）。固定 rev 保证可复现且仓库自包含。
 fs-toolkit = { git = "https://github.com/WUNELEZI1/fs_toolkit-rs", rev = "75c6e7a06c603919b8bd5f6e6c5e6e8dab741f4f" }
 
+# 非 Windows 平台的 USB 后端：vendored libusb（静态编译，运行时零外部库）。
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+rusb = { version = "0.9", features = ["vendored"] }
+
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61"
 features = [

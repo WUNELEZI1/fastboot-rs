@@ -32,12 +32,7 @@ mod i18n;
 mod imagetool;
 mod progress;
 mod sparse;
-#[cfg(target_os = "windows")]
 mod usb;
-#[cfg(not(target_os = "windows"))]
-mod usb_stub;
-#[cfg(not(target_os = "windows"))]
-use usb_stub as usb;
 
 use std::fs;
 use std::path::PathBuf;
