@@ -3,28 +3,26 @@
 //! 打开链：① `ANDROID_USB_CLASS_ID` 裸接口（WinUSB）→ ② 枚举全部设备接口找 WinUSB 子接口
 //! （复合设备）→ ③ androidusb.sys 复合管道路径 `\\PIPE_<NN>`（最后回退）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Parent, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE,
-    DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
-    SP_DEVINFO_DATA,
+    CM_Get_Parent, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows_sys::Win32::Devices::Usb::{
-    IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION,
-    IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, USB_CONFIGURATION_DESCRIPTOR_TYPE,
-    USB_DESCRIPTOR_REQUEST, USB_DESCRIPTOR_REQUEST_0, USB_ENDPOINT_DESCRIPTOR_TYPE,
-    USB_INTERFACE_DESCRIPTOR, USB_INTERFACE_DESCRIPTOR_TYPE, USB_NODE_CONNECTION_INFORMATION_EX,
-    USB_STRING_DESCRIPTOR, USB_STRING_DESCRIPTOR_TYPE, WINUSB_INTERFACE_HANDLE,
-    WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetAssociatedInterface, WinUsb_Initialize,
-    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy,
-    WinUsb_WritePipe,
+    IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
+    USB_CONFIGURATION_DESCRIPTOR_TYPE, USB_DESCRIPTOR_REQUEST, USB_DESCRIPTOR_REQUEST_0,
+    USB_ENDPOINT_DESCRIPTOR_TYPE, USB_INTERFACE_DESCRIPTOR, USB_INTERFACE_DESCRIPTOR_TYPE,
+    USB_NODE_CONNECTION_INFORMATION_EX, USB_STRING_DESCRIPTOR, USB_STRING_DESCRIPTOR_TYPE,
+    WINUSB_INTERFACE_HANDLE, WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetAssociatedInterface,
+    WinUsb_Initialize, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe,
+    WinUsb_SetPipePolicy, WinUsb_WritePipe,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, TRUE,
+    CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    TRUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
@@ -35,7 +33,7 @@ use windows_sys::core::GUID;
 
 use crate::error::Result;
 use crate::usb::enumerate::{
-    collect_interface_paths, parse_vid_pid, read_interface_path, WinUsbDeviceInfo,
+    WinUsbDeviceInfo, collect_interface_paths, parse_vid_pid, read_interface_path,
 };
 use crate::usb::{DEVINST, FASTBOOT_ENUM_GUIDS, GUID_USB_HUB};
 
@@ -94,9 +92,7 @@ impl Drop for Transport {
                     }
                 }
                 Transport::WinUsb {
-                    interface,
-                    handle,
-                    ..
+                    interface, handle, ..
                 } => {
                     WinUsb_Free(*handle);
                     if *interface != INVALID_HANDLE_VALUE {
@@ -202,7 +198,9 @@ impl WinUsbFastbootClient {
                         bail!("写入端点失败: 错误码 {}", GetLastError());
                     }
                 }
-                Transport::WinUsb { handle, write_pipe, .. } => {
+                Transport::WinUsb {
+                    handle, write_pipe, ..
+                } => {
                     let mut written = 0u32;
                     if WinUsb_WritePipe(
                         *handle,
@@ -253,7 +251,9 @@ impl WinUsbFastbootClient {
                         bail!("读取端点失败: 错误码 {}", GetLastError());
                     }
                 }
-                Transport::WinUsb { handle, read_pipe, .. } => {
+                Transport::WinUsb {
+                    handle, read_pipe, ..
+                } => {
                     if WinUsb_ReadPipe(
                         *handle,
                         *read_pipe,
@@ -278,8 +278,8 @@ impl WinUsbFastbootClient {
         if bytes.len() < 4 {
             bail!("USB 响应太短: {} 字节", bytes.len());
         }
-        let status = std::str::from_utf8(&bytes[..4])
-            .map_err(|e| anyhow!("响应状态解析失败: {e}"))?;
+        let status =
+            std::str::from_utf8(&bytes[..4]).map_err(|e| anyhow!("响应状态解析失败: {e}"))?;
         let data_end = bytes[4..]
             .iter()
             .position(|&b| b == 0x00)
@@ -473,11 +473,7 @@ impl WinUsbFastbootClient {
             let aligned = match self.get_var("erase-block-size") {
                 Ok(v) => {
                     let eb = Self::parse_size(&v).unwrap_or(1);
-                    if eb > 1 {
-                        need.div_ceil(eb) * eb
-                    } else {
-                        need
-                    }
+                    if eb > 1 { need.div_ceil(eb) * eb } else { need }
                 }
                 Err(_) => need,
             };
@@ -581,11 +577,7 @@ impl WinUsbFastbootClient {
         let aligned = match self.get_var("erase-block-size") {
             Ok(s) => {
                 let eb = Self::parse_size(&s).unwrap_or(1);
-                if eb > 1 {
-                    size.div_ceil(eb) * eb
-                } else {
-                    size
-                }
+                if eb > 1 { size.div_ceil(eb) * eb } else { size }
             }
             Err(_) => size,
         };
@@ -646,12 +638,18 @@ impl WinUsbFastbootClient {
 
         match fstype.as_str() {
             "ext4" | "ext3" | "ext2" => {
-                debug!("文件系统: {} (分区: '{}', 大小: {} 字节)", fstype, partition, size);
+                debug!(
+                    "文件系统: {} (分区: '{}', 大小: {} 字节)",
+                    fstype, partition, size
+                );
                 let prefix = crate::ext4::create_minimal_ext4(size);
                 self.flash_sparse_from_prefix(partition, &prefix)?;
             }
             "f2fs" => {
-                debug!("文件系统: f2fs (分区: '{}', 大小: {} 字节)", partition, size);
+                debug!(
+                    "文件系统: f2fs (分区: '{}', 大小: {} 字节)",
+                    partition, size
+                );
                 let prefix = crate::f2fs::create_minimal_f2fs(size);
                 self.flash_sparse_from_prefix(partition, &prefix)?;
             }
@@ -660,7 +658,10 @@ impl WinUsbFastbootClient {
                 self.erase(partition)?;
             }
             s if s.contains("raw") => {
-                debug!("文件系统: {} (分区: '{}'), 按 raw 处理直接擦除", fstype, partition);
+                debug!(
+                    "文件系统: {} (分区: '{}'), 按 raw 处理直接擦除",
+                    fstype, partition
+                );
                 self.erase(partition)?;
             }
             _ => bail!(
@@ -724,7 +725,12 @@ impl WinUsbFastbootClient {
                     let mut off = 0;
                     while off < d.len() {
                         let n = (d.len() - off).min(block);
-                        self.download_and_flash(partition, &d[off..off + n], block, progress.clone())?;
+                        self.download_and_flash(
+                            partition,
+                            &d[off..off + n],
+                            block,
+                            progress.clone(),
+                        )?;
                         off += n;
                     }
                 }
@@ -972,7 +978,10 @@ pub(crate) unsafe fn is_fastboot_interface(path: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
     if h == INVALID_HANDLE_VALUE {
-        debug!("is_fastboot_interface: CreateFile 失败 (错误码 {})", last_err);
+        debug!(
+            "is_fastboot_interface: CreateFile 失败 (错误码 {})",
+            last_err
+        );
         return false;
     }
 
@@ -1082,7 +1091,10 @@ unsafe fn open_winusb_path(path: &str, vid: u16, pid: u16) -> Option<(WinUsbFast
             read_pipe, write_pipe, canonical
         );
         set_winusb_read_timeout(winusb_handle, read_pipe);
-        return Some((make_winusb_client(h, winusb_handle, read_pipe, write_pipe, vid, pid), canonical));
+        return Some((
+            make_winusb_client(h, winusb_handle, read_pipe, write_pipe, vid, pid),
+            canonical,
+        ));
     }
 
     debug!("接口 0 无可用读写管道，尝试关联接口");
@@ -1096,7 +1108,10 @@ unsafe fn open_winusb_path(path: &str, vid: u16, pid: u16) -> Option<(WinUsbFast
                     iface, read_pipe, write_pipe, canonical
                 );
                 set_winusb_read_timeout(assoc, read_pipe);
-                return Some((make_winusb_client(h, assoc, read_pipe, write_pipe, vid, pid), canonical));
+                return Some((
+                    make_winusb_client(h, assoc, read_pipe, write_pipe, vid, pid),
+                    canonical,
+                ));
             }
             WinUsb_Free(assoc);
         }
@@ -1191,11 +1206,7 @@ unsafe fn open_parent_hub(parent_devinst: DEVINST) -> Option<HANDLE> {
 }
 
 /// 向上遍历设备树找到 USB hub 并定位匹配的 USB 连接（VID/PID），返回 `(hub 句柄, 连接号)`。
-unsafe fn find_hub_and_connection(
-    vid: u16,
-    pid: u16,
-    devinst: DEVINST,
-) -> Option<(HANDLE, u32)> {
+unsafe fn find_hub_and_connection(vid: u16, pid: u16, devinst: DEVINST) -> Option<(HANDLE, u32)> {
     let mut cur = devinst;
     let mut hub: Option<HANDLE> = None;
     for _ in 0..6 {
@@ -1249,8 +1260,9 @@ unsafe fn find_hub_and_connection(
 
 /// 通过父 hub 发现 Fastboot 接口的批量 IN/OUT 端点序号（androidusb.sys 按序号命名管道 PIPE_<NN>）。
 unsafe fn discover_endpoints(vid: u16, pid: u16, devinst: DEVINST) -> Result<(u8, u8)> {
-    let (hub, conn) = find_hub_and_connection(vid, pid, devinst)
-        .ok_or_else(|| anyhow!("无法打开设备父集线器（设备可能正在重启或 USB 状态不稳定，请稍后重试）"))?;
+    let (hub, conn) = find_hub_and_connection(vid, pid, devinst).ok_or_else(|| {
+        anyhow!("无法打开设备父集线器（设备可能正在重启或 USB 状态不稳定，请稍后重试）")
+    })?;
 
     let req = USB_DESCRIPTOR_REQUEST {
         ConnectionIndex: conn,
@@ -1380,7 +1392,10 @@ unsafe fn read_usb_string_raw(hub: HANDLE, conn: u32, index: u8, lang: u16) -> O
         std::ptr::null_mut(),
     ) == FALSE
     {
-        debug!("read_usb_string_raw index={index} lang={lang} DeviceIoControl FALSE err={}", GetLastError());
+        debug!(
+            "read_usb_string_raw index={index} lang={lang} DeviceIoControl FALSE err={}",
+            GetLastError()
+        );
         return None;
     }
     let desc_start = std::mem::size_of::<USB_DESCRIPTOR_REQUEST>() - 1;
@@ -1500,7 +1515,11 @@ pub(crate) unsafe fn read_serial_via_fastboot(path: &str) -> Option<String> {
 
 /// 枚举全部设备接口连接设备：复合设备（联发科等）的父接口背后是 usbccgp（非 WinUSB），真正的
 /// WinUSB 接口是某个 `MI_xx` 子接口，必须走这一步拿到正确路径。只返回「标准 fastboot 接口」(FF/42/03)。
-unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Option<WinUsbFastbootClient> {
+unsafe fn try_connect_winusb_all(
+    vid: u16,
+    pid: u16,
+    skip: Option<&str>,
+) -> Option<WinUsbFastbootClient> {
     let mut canonical: Option<WinUsbFastbootClient> = None;
     for &guid in FASTBOOT_ENUM_GUIDS {
         let dev_info = SetupDiGetClassDevsW(
@@ -1580,7 +1599,9 @@ unsafe fn try_connect_winusb_all(vid: u16, pid: u16, skip: Option<&str>) -> Opti
 ///   3. androidusb.sys 复合管道路径 `\\PIPE_<NN>`（最后回退）。
 unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient> {
     debug!("尝试 ANDROID_USB_CLASS_ID 裸接口: {}", info.device_name);
-    if let Some((client, true)) = open_winusb_path(&info.device_name, info.vendor_id, info.product_id) {
+    if let Some((client, true)) =
+        open_winusb_path(&info.device_name, info.vendor_id, info.product_id)
+    {
         return Ok(client);
     }
 
@@ -1588,12 +1609,16 @@ unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<WinUsbFastbootClient
         "ANDROID 裸接口不可用（非 WinUSB），枚举全部设备接口寻找 WinUSB 子接口 (VID={:04X} PID={:04X})",
         info.vendor_id, info.product_id
     );
-    if let Some(client) = try_connect_winusb_all(info.vendor_id, info.product_id, Some(&info.device_name)) {
+    if let Some(client) =
+        try_connect_winusb_all(info.vendor_id, info.product_id, Some(&info.device_name))
+    {
         return Ok(client);
     }
 
     debug!("尝试 androidusb.sys 复合管道路径");
-    if let Ok((out_index, in_index)) = discover_endpoints(info.vendor_id, info.product_id, info.devinst) {
+    if let Ok((out_index, in_index)) =
+        discover_endpoints(info.vendor_id, info.product_id, info.devinst)
+    {
         if let Ok(read_pipe) = open_pipe(&info.device_name, in_index) {
             if let Ok(write_pipe) = open_pipe(&info.device_name, out_index) {
                 return Ok(WinUsbFastbootClient {

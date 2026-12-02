@@ -2,7 +2,7 @@
 
 > 一个用 **纯 Rust** 编写的 Windows 平台 Fastboot 协议命令行工具 —— **单文件、零外部 DLL、体积约 234 KB**。
 
-`fastboot-rs` 旨在替代 Android 平台工具包里的 `fastboot.exe`：不依赖任何第三方动态库（USB 传输直接使用系统自带的 WinUSB / `androidusb.sys`），仅依赖 `anyhow` 与 `windows-sys`，发布产物是一个可直接拷贝运行的 `.exe`。
+`fastboot-rs` 旨在替代 Android 平台工具包里的 `fastboot.exe`：不依赖任何第三方动态库（USB 传输直接使用系统自带的 WinUSB / `androidusb.sys`），运行时零外部 DLL，发布产物是一个可直接拷贝运行的 `.exe`。错误层与 CLI 解析均为自实现，除 Windows 系统绑定外仅依赖零第三方依赖的 `fs-toolkit`（用于离线镜像处理）。
 
 ## 特性
 
@@ -10,6 +10,7 @@
 - **单文件零 DLL**：USB 后端完全基于系统驱动实现，运行时不需要 `libusb`、`AdbWinApi.dll` 等任何外部文件。
 - **极简依赖**：编译期仅生成对系统 DLL（`setupapi.dll` / `winusb.dll` / `kernel32.dll` 等）的导入表，无静态链接负担。
 - **自实现文件系统与镜像处理**：纯 Rust 生成最小 ext4 / f2fs 镜像（用于 `format`），以及 Android sparse 镜像解析（用于 `flash`），无需 `mke2fs` / `make_f2fs`。
+- **离线镜像工具（`image` 命令族）**：刷机前可在主机侧探测/遍历 ext4/f2fs/erofs、展开 sparse、解析 boot/super/gpt/payload 镜像；该命令族跨平台可用（Linux/macOS 亦可），无需连接设备。底层复用零依赖的 `fs-toolkit`。
 - **协议输出与原生 fastboot 对齐**：`(bootloader) ...`、`OKAY [  X.XXXs]`、`FAILED (remote: '...')`、`Finished. Total time: X.XXXs` 等格式一致。
 
 ## 构建
@@ -77,6 +78,27 @@ fastboot-rs [全局选项] <命令> [参数]
 | `flashall` | 刷写整包镜像目录（`--img-dir`） |
 | `version` / `help` | 版本 / 帮助 |
 
+### 离线镜像工具（`image` 命令族）
+
+无需连接设备，可跨平台运行。详见 `fastboot-rs image --help`。
+
+| 命令 | 说明 |
+| --- | --- |
+| `image detect <file>` | 探测镜像类型（ext4 / f2fs / erofs / sparse） |
+| `image info <file>` | 镜像概览：类型、大小、文件系统条目统计；sparse 显示 chunk/CRC 信息 |
+| `image list <file> [path]` | 列出文件系统目录内容 |
+| `image read <file> <path> [-o <out>]` | 读取文件内容（默认输出到 stdout） |
+| `image extract <file> [-d <dir>]` | 全量提取文件系统到目录（含路径穿越防护） |
+| `image sparse-info <file>` | sparse 镜像 chunk 统计与 CRC 校验 |
+| `image sparse-unpack <file> -o <out>` | 将 sparse 展开为原始线性镜像 |
+| `image boot-info <file>` | boot / recovery 镜像头部信息（v0–v4） |
+| `image boot-unpack <file> [-d <dir>]` | 解包 boot 镜像 |
+| `image super-info <file>` | super 动态分区逻辑表 |
+| `image gpt-dump <file>` | 列出 GPT 分区表 |
+| `image payload-info <file>` | OTA payload.bin 清单概览 |
+| `image payload-list <file>` | 列出 payload 内分区 |
+| `image payload-extract <file> -p <part> -o <out>` | 提取 payload 内分区镜像（支持 OTA zip） |
+
 ## 架构简述
 
 | 模块 | 职责 |
@@ -88,8 +110,23 @@ fastboot-rs [全局选项] <命令> [参数]
 | `src/main.rs` | 手写 CLI 解析器与命令分发（不依赖 `clap`），与原生 fastboot 输出格式对齐 |
 | `src/ext4.rs` / `src/f2fs.rs` | 纯 Rust 生成最小 ext4 / f2fs 镜像，供 `format` 使用 |
 | `src/sparse.rs` | Android sparse 镜像解析，供 `flash` 使用 |
+| `src/imagetool.rs` | 离线镜像工具族：基于 `fs-toolkit` 的探测/遍历/sparse 展开/boot/super/gpt/payload 解析 |
+| `src/usb_stub.rs` | 非 Windows 平台 USB 占位后端：让离线命令与单测可跨平台编译运行（设备操作明确报错） |
 
-整个工程为 **纯同步、无异步运行时**（fastboot 协议严格顺序请求/响应），公共方法均为 `&mut self`，无 `Arc<Mutex>` 开销。
+设备通信部分为 **纯同步、无异步运行时**（fastboot 协议严格顺序请求/响应），公共方法均为 `&mut self`，无 `Arc<Mutex>` 开销。
+
+### 开发与验证
+
+工具链使用 nightly（edition 2024）。USB 后端按平台条件编译，因此在 Linux/macOS 上也能跑完整的格式检查与测试：
+
+```bash
+# 跨平台逻辑与单测（Linux 示例）
+cargo +nightly fmt --all -- --check
+cargo +nightly clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+cargo +nightly test --target x86_64-unknown-linux-gnu
+# 核心交付平台（Windows）编译检查
+cargo +nightly check --target x86_64-pc-windows-msvc
+```
 
 ## 注意事项 / 已知限制
 

@@ -1,16 +1,14 @@
 //! 设备枚举：SetupAPI 枚举 Fastboot 接口，并读取序列号（USB 描述符 → 设备树 → 协议层三级回退）。
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
-    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+    CM_Get_DevNode_PropertyW, CM_Get_Parent, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW,
 };
 use windows_sys::core::GUID;
 
-use crate::usb::transport::{
-    is_fastboot_interface, read_serial_via_fastboot, read_serial_via_hub,
-};
+use crate::usb::transport::{is_fastboot_interface, read_serial_via_fastboot, read_serial_via_hub};
 use crate::usb::{DEVINST, DEVPKEY_SERIAL, FASTBOOT_ENUM_GUIDS, FASTBOOT_VIDS};
 
 /// 枚举到的 Fastboot 设备信息。
@@ -103,7 +101,10 @@ pub(crate) unsafe fn collect_interface_paths(guid: &GUID) -> Vec<(String, DEVINS
         flags,
     );
     if dev_info == -1 {
-        debug!("SetupDiGetClassDevsW 失败 (错误码: {})", windows_sys::Win32::Foundation::GetLastError());
+        debug!(
+            "SetupDiGetClassDevsW 失败 (错误码: {})",
+            windows_sys::Win32::Foundation::GetLastError()
+        );
         return out;
     }
 

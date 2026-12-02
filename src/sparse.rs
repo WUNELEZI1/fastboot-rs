@@ -118,20 +118,38 @@ impl<'a> SparseImage<'a> {
                         return Err(SparseError::BadChunk);
                     }
                     let offset = pos + chunk_hdr_size;
-                    ChunkMeta { ty: cty, offset, len: dlen, value: 0, bytes }
+                    ChunkMeta {
+                        ty: cty,
+                        offset,
+                        len: dlen,
+                        value: 0,
+                        bytes,
+                    }
                 }
                 CHUNK_FILL => {
                     if total_sz - chunk_hdr_size != 4 {
                         return Err(SparseError::BadChunk);
                     }
                     let value = rd_u32(data, pos + chunk_hdr_size);
-                    ChunkMeta { ty: cty, offset: 0, len: 0, value, bytes }
+                    ChunkMeta {
+                        ty: cty,
+                        offset: 0,
+                        len: 0,
+                        value,
+                        bytes,
+                    }
                 }
                 CHUNK_DONT_CARE => {
                     if total_sz != chunk_hdr_size {
                         return Err(SparseError::BadChunk);
                     }
-                    ChunkMeta { ty: cty, offset: 0, len: 0, value: 0, bytes }
+                    ChunkMeta {
+                        ty: cty,
+                        offset: 0,
+                        len: 0,
+                        value: 0,
+                        bytes,
+                    }
                 }
                 CHUNK_CRC32 => {
                     if total_sz - chunk_hdr_size != 4 {
@@ -139,7 +157,13 @@ impl<'a> SparseImage<'a> {
                     }
                     let value = rd_u32(data, pos + chunk_hdr_size);
                     crc_value = Some(value);
-                    ChunkMeta { ty: cty, offset: 0, len: 0, value, bytes: 0 }
+                    ChunkMeta {
+                        ty: cty,
+                        offset: 0,
+                        len: 0,
+                        value,
+                        bytes: 0,
+                    }
                 }
                 _ => return Err(SparseError::UnknownChunkType(cty)),
             };
@@ -153,14 +177,22 @@ impl<'a> SparseImage<'a> {
             return Err(SparseError::BadHeader);
         }
 
-        Ok(Self { data, blk_size, chunks, crc_value })
+        Ok(Self {
+            data,
+            blk_size,
+            chunks,
+            crc_value,
+        })
     }
 
     /// 逐个 chunk 迭代，供刷写逻辑使用。
     pub fn chunks(&self) -> impl Iterator<Item = SparseChunk<'_>> {
         self.chunks.iter().map(|m| match m.ty {
             CHUNK_RAW => SparseChunk::Raw(&self.data[m.offset..m.offset + m.len]),
-            CHUNK_FILL => SparseChunk::Fill { value: m.value, bytes: m.bytes },
+            CHUNK_FILL => SparseChunk::Fill {
+                value: m.value,
+                bytes: m.bytes,
+            },
             CHUNK_DONT_CARE => SparseChunk::DontCare(m.bytes),
             CHUNK_CRC32 => SparseChunk::Crc(m.value),
             _ => unreachable!(),
@@ -251,9 +283,15 @@ impl<'a> SparseImage<'a> {
             if packed > max_bytes {
                 return Err(SparseError::BadChunk);
             }
-            let blocks = (m.bytes / bs) as u64;
+            let blocks = m.bytes / bs;
             if !cur.is_empty() && cur_bytes + packed > max_bytes {
-                pieces.push(build_piece(self.data, &cur, cur_start_block, cur_end_block, self.blk_size)?);
+                pieces.push(build_piece(
+                    self.data,
+                    &cur,
+                    cur_start_block,
+                    cur_end_block,
+                    self.blk_size,
+                )?);
                 cur.clear();
                 cur_start_block = cur_end_block;
                 cur_bytes = piece_budget(cur_start_block);
@@ -263,7 +301,13 @@ impl<'a> SparseImage<'a> {
             cur_end_block += blocks;
         }
         if !cur.is_empty() {
-            pieces.push(build_piece(self.data, &cur, cur_start_block, cur_end_block, self.blk_size)?);
+            pieces.push(build_piece(
+                self.data,
+                &cur,
+                cur_start_block,
+                cur_end_block,
+                self.blk_size,
+            )?);
         }
         if pieces.is_empty() {
             // 空镜像（只有 CRC chunk）：生成一个空分片（无数据）
@@ -378,7 +422,7 @@ impl<'a> SparseImage<'a> {
         if block_size == 0 || !block_size.is_power_of_two() || bs % 4 != 0 {
             return Err(SparseError::BadBlockSize(block_size));
         }
-        if prefix.len() % bs != 0 {
+        if !prefix.len().is_multiple_of(bs) {
             return Err(SparseError::BadHeader);
         }
         let prefix_blocks = (prefix.len() / bs) as u32;
@@ -483,7 +527,7 @@ fn classify(block: &[u8]) -> Class {
     let w0 = [block[0], block[1], block[2], block[3]];
     let mut i = 4;
     while i < block.len() {
-        if &block[i..i + 4] != &w0[..] {
+        if block[i..i + 4] != w0[..] {
             return Class::Raw;
         }
         i += 4;
@@ -759,9 +803,7 @@ mod tests {
                         n -= 4;
                     }
                 }
-                SparseChunk::DontCare(bytes) => {
-                    expanded.resize(expanded.len() + bytes as usize, 0)
-                }
+                SparseChunk::DontCare(bytes) => expanded.resize(expanded.len() + bytes as usize, 0),
                 SparseChunk::Crc(_) => {}
             }
         }

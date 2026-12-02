@@ -34,7 +34,9 @@ impl std::error::Error for MsgError {}
 impl Error {
     /// 由消息构造错误（等效于 `anyhow!` 宏）。
     pub fn msg(s: impl Into<String>) -> Self {
-        Error { inner: Box::new(MsgError(s.into())) }
+        Error {
+            inner: Box::new(MsgError(s.into())),
+        }
     }
 }
 

@@ -6,8 +6,14 @@ version = 4
 name = "fastboot-rs"
 version = "0.1.0"
 dependencies = [
+ "fs-toolkit",
  "windows-sys",
 ]
+
+[[package]]
+name = "fs-toolkit"
+version = "0.1.0"
+source = "git+https://github.com/WUNELEZI1/fs_toolkit-rs?rev=75c6e7a06c603919b8bd5f6e6c5e6e8dab741f4f#75c6e7a06c603919b8bd5f6e6c5e6e8dab741f4f"
 
 [[package]]
 name = "windows-link"

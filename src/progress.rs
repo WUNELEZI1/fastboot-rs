@@ -15,8 +15,8 @@
 //! 非 TTY（管道 / 文件重定向）时不启动渲染线程，避免污染输出。
 
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,13 +67,19 @@ impl Progress {
                     thread::sleep(Duration::from_millis(40));
                 }
                 // 完成后清掉当前行，避免残留进度条
-                let _ = eprint!("\r{: <80}\r", "");
+                eprint!("\r{: <80}\r", "");
                 let _ = io::stderr().flush();
             }))
         } else {
             None
         };
-        Progress { total, sent, done, handle, indeterminate }
+        Progress {
+            total,
+            sent,
+            done,
+            handle,
+            indeterminate,
+        }
     }
 
     /// 返回共享的字节计数器，交给传输层在发送数据时累加。
@@ -108,8 +114,8 @@ impl Drop for Progress {
 
 fn draw_bar(label: &str, cur: u64, total: u64, start: Instant) {
     const W: u64 = 30;
-    let pct = if total == 0 { 100 } else { (cur * 100 / total) as u32 };
-    let filled = if total == 0 { W } else { (cur * W / total).min(W) };
+    let pct = (cur * 100).checked_div(total).map_or(100, |v| v as u32);
+    let filled = (cur * W).checked_div(total).map_or(W, |v| v.min(W));
     let mut bar = String::with_capacity(W as usize);
     for i in 0..W {
         bar.push(if i < filled { '#' } else { '-' });

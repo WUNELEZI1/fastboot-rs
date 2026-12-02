@@ -71,8 +71,7 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     let inodes_per_group = INODES_PER_GROUP;
 
     // 计算 inode table 占用的块数
-    let inode_table_blocks =
-        (inodes_per_group as u64 * INODE_SIZE as u64).div_ceil(BLOCK_SIZE); // 16
+    let inode_table_blocks = (inodes_per_group as u64 * INODE_SIZE as u64).div_ceil(BLOCK_SIZE); // 16
 
     // 块号布局（4096 字节块，block 编号从 0 起）。旧实现把 GDT 写在偏移 2048（那是 1KiB 块布局下
     // 的位置），导致内核 / e2fsck 按 4096 块布局在 block 1 处读到的是 bitmap 而非 GDT，报
@@ -166,8 +165,8 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     // s_uuid (0x68) - 16 字节 UUID
     // 使用固定 UUID 以便可重复
     let uuid: [u8; 16] = [
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF,
     ];
     sb[0x68..0x78].copy_from_slice(&uuid);
     // s_volume_name (0x78) - 16 字节
@@ -219,8 +218,8 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     // 保持为零
 
     // ==================== Group Descriptors (block 1, 偏移 4096) ====================
-    let gdt = &mut image[(gdt_blk as usize) * BLOCK_SIZE as usize
-        .. (gdt_blk as usize) * BLOCK_SIZE as usize + 32];
+    let gdt = &mut image
+        [(gdt_blk as usize) * BLOCK_SIZE as usize..(gdt_blk as usize) * BLOCK_SIZE as usize + 32];
 
     // bg_block_bitmap_lo (0x00)
     write_u32_le(gdt, 0x00, block_bitmap_blk);
@@ -462,10 +461,7 @@ mod tests {
         // 验证根目录 inode（inode table 在 block 4）
         let inode_table_start = 4 * 4096;
         let root_inode_off = inode_table_start + 256;
-        let i_mode = u16::from_le_bytes([
-            image[root_inode_off],
-            image[root_inode_off + 1],
-        ]);
+        let i_mode = u16::from_le_bytes([image[root_inode_off], image[root_inode_off + 1]]);
         assert_eq!(i_mode, 0x41ED);
 
         // 验证根目录数据块位置
@@ -497,8 +493,14 @@ mod tests {
         // 用 write_partition_sparse 封装（format 实际用法：total_size = prefix.len()）。
         // expanded_size 应等于前缀长度（文件系统自身块数），而非整个分区大小——剩余分区由 erase 清零。
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&image, 4096, image.len() as u64, &mut sparse, true)
-            .unwrap();
+        crate::sparse::SparseImage::write_partition_sparse(
+            &image,
+            4096,
+            image.len() as u64,
+            &mut sparse,
+            true,
+        )
+        .unwrap();
         let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
         assert_eq!(img.expanded_size(), image.len() as u64);
         img.verify_crc().unwrap(); // CRC 自洽
@@ -507,8 +509,14 @@ mod tests {
         let big = create_minimal_ext4(238u64 * 1024 * 1024 * 1024);
         assert_eq!(big.len(), 21 * 4096);
         let mut sparse2 = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(&big, 4096, big.len() as u64, &mut sparse2, true)
-            .unwrap();
+        crate::sparse::SparseImage::write_partition_sparse(
+            &big,
+            4096,
+            big.len() as u64,
+            &mut sparse2,
+            true,
+        )
+        .unwrap();
         let img2 = crate::sparse::SparseImage::parse(&sparse2).unwrap();
         assert_eq!(img2.expanded_size(), big.len() as u64);
         img2.verify_crc().unwrap();
@@ -517,10 +525,10 @@ mod tests {
     #[test]
     fn test_parse_u64_hex_variants() {
         // 带 0x 前缀
-        assert_eq!(parse_u64_hex("0x1A638F8000").unwrap(), 0x1A63_8F80_00);
+        assert_eq!(parse_u64_hex("0x1A638F8000").unwrap(), 0x001A_638F_8000);
         // 无前缀的十六进制（MediaTek LK 的 partition-size 变量格式）
-        assert_eq!(parse_u64_hex("1a638f8000").unwrap(), 0x1A63_8F80_00);
-        assert_eq!(parse_u64_hex("80000").unwrap(), 0x80000);
+        assert_eq!(parse_u64_hex("1a638f8000").unwrap(), 0x001A_638F_8000);
+        assert_eq!(parse_u64_hex("80000").unwrap(), 0x8_0000);
         // 带空格
         assert_eq!(parse_u64_hex(" 0x280000000 ").unwrap(), 0x2_8000_0000);
     }

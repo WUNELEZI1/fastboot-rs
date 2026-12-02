@@ -5,15 +5,20 @@
 //! - [`enumerate`]: SetupAPI 设备枚举与序列号读取；
 //! - [`transport`]: 连接 / 传输 / `WinUsbFastbootClient` 协议与刷写。
 
-#![allow(non_snake_case, non_upper_case_globals, dead_code, unsafe_op_in_unsafe_fn)]
+#![allow(
+    non_snake_case,
+    non_upper_case_globals,
+    dead_code,
+    unsafe_op_in_unsafe_fn
+)]
 #![allow(clippy::upper_case_acronyms, clippy::collapsible_if)]
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use windows_sys::Win32::Foundation::DEVPROPKEY;
 use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
 use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_HUB;
+use windows_sys::Win32::Foundation::DEVPROPKEY;
 use windows_sys::core::GUID;
 
 #[macro_use]
