@@ -9,6 +9,14 @@
 #
 # 若将来新增依赖，国内源会自动生效（$CARGO_HOME/config.toml）。
 
+# 在 Linux 开发机上用 wine 运行 Windows 测试二进制（见 scripts/run-wine*.sh）。
+# 真机 / CI(Windows) 上不需要，cargo 会直接执行。
+[target.x86_64-pc-windows-gnu]
+runner = "./scripts/run-wine.sh"
+
+[target.i686-pc-windows-gnu]
+runner = "./scripts/run-wine32.sh"
+
 [build]
 # 仅 Windows：默认 64 位（x86_64）。构建 32 位：
 #   cargo build --release --target i686-pc-windows-msvc

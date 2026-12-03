@@ -546,7 +546,7 @@ fn dispatch(
     sub: &str,
     rest: &[String],
     slot: &Option<String>,
-    serial: &Option<String>,
+    _serial: &Option<String>,
     start_total: Instant,
     opts: DispatchOpts<'_>,
 ) -> Result<()> {
@@ -572,6 +572,8 @@ fn dispatch(
                 )
             })?;
             let target = resolve_partition(fb, partition, slot);
+            // 官方在 erase 前会读分区类型（用于日志与 logical 判断），保持同样的查询序列。
+            let _ = fb.get_var(&format!("partition-type:{target}"));
             let start = Instant::now();
             step_label(&i18n::tr("erasing", &[&target]));
             run_command(fb, &format!("erase:{target}"), start, start_total, true)?;
@@ -654,6 +656,8 @@ fn dispatch(
                 )
             })?;
             let target = resolve_partition(fb, partition, slot);
+            // 官方顺序：partition-type → partition-size → 执行格式化。
+            let _ = fb.get_var(&format!("partition-type:{target}"));
             // 官方内联语法 format[:FS_TYPE[:SIZE]] 优先；否则取位置参数 fs_type。
             let (inline_fs, inline_size) = match opts.format_inline.as_deref() {
                 Some(v) => {
@@ -717,12 +721,10 @@ fn dispatch(
                 }
                 hint_reboot_to_fastboot(fb);
             }
+            // 与官方一致：发完重启命令、打印 OKAY 后立即退出，不等待设备重新枚举
+            // （等待会让脚本/自动化在设备确实重启时无谓阻塞，且官方从不等待）。
+            let _ = orig;
             send_no_resp(fb, &reboot_cmd(mode), start_total)?;
-            // 重启到 bootloader / fastboot / fastbootd 后，设备会重新以 fastboot 模式枚举，
-            // 等待其重新出现（与原生 fastboot 的 "< waiting for any device >" 一致）。
-            if matches!(mode, "bootloader" | "fastboot" | "fastbootd") {
-                wait_for_fastboot_return(serial, mode, Some(orig));
-            }
         }
         // 带连字符的 reboot-* 是 reboot <mode> 的等价别名，统一经 reboot_cmd 生成，
         // 保证两种写法发送到设备的字节完全一致（之前 reboot-recovery 误发成
@@ -733,11 +735,9 @@ fn dispatch(
             // 由 0E8D:201C 变 18D1:4EE0）。若保持句柄打开，同一物理 USB 口被旧接口占用，
             // 设备无法重枚举成新 PID，导致重连失败。
             send_no_resp(fb, &reboot_cmd("bootloader"), start_total)?;
-            wait_for_fastboot_return(serial, "bootloader", None);
         }
         "reboot-recovery" => send_no_resp(fb, &reboot_cmd("recovery"), start_total)?,
         "reboot-fastboot" => {
-            let orig = (fb.vid, fb.pid);
             // 官方 fastboot 行为：先查 is-userspace，若已在 fastbootd 则无需重启。
             if is_already_fastbootd(fb) {
                 let start_cmd = Instant::now();
@@ -750,8 +750,6 @@ fn dispatch(
             }
             hint_reboot_to_fastboot(fb);
             send_no_resp(fb, &reboot_cmd("fastboot"), start_total)?;
-            // send_no_resp 内部已 fb.close() 释放旧句柄，否则设备无法重枚举为 fastbootd
-            wait_for_fastboot_return(serial, "fastboot", Some(orig));
         }
         "continue" => send_no_resp(fb, "continue", start_total)?,
         "set-active" | "set_active" => {
@@ -761,6 +759,8 @@ fn dispatch(
                     i18n::tr("missing_arg", &["set-active", i18n::t("n_slot")])
                 )
             })?;
+            // 官方先确认设备上报的槽位数量，再设置活跃槽位。
+            let _ = fb.get_var("slot-count");
             let start = Instant::now();
             run_command(
                 fb,
@@ -929,7 +929,7 @@ fn dispatch(
                 img.len().div_ceil(1024)
             ));
             let start = Instant::now();
-            match fb.boot(&img, None, None) {
+            match fb.boot(&img) {
                 Ok(()) => {
                     step_okay(start);
                     finished(start_total);
@@ -1057,11 +1057,24 @@ fn dispatch(
         // wipe-super [SUPER_EMPTY]：清空 super 动态分区（fastbootd）。
         // 可选 super_empty.img 先下载到设备 buffer，再发送 wipe-super。
         "wipe-super" => {
-            if let Some(img) = rest.first() {
-                let data = fs::read(img)
-                    .map_err(|e| anyhow!("{}", i18n::tr("read_super_failed", &[&e.to_string()])))?;
-                fb.download(&data, None)?;
-            }
+            // 官方语义：不带参数时读取 `$ANDROID_PRODUCT_OUT/super_empty.img`；
+            // 环境变量未设置则直接报错退出，**不向设备发送任何命令**。
+            let img_path = match rest.first() {
+                Some(p) => p.clone(),
+                None => match std::env::var("ANDROID_PRODUCT_OUT") {
+                    Ok(dir) => {
+                        let sep = if dir.ends_with(['/', '\\']) { "" } else { "/" };
+                        format!("{dir}{sep}super_empty.img")
+                    }
+                    Err(_) => {
+                        eprintln!("fastboot: error: ANDROID_PRODUCT_OUT not set");
+                        process::exit(1);
+                    }
+                },
+            };
+            let data = fs::read(&img_path)
+                .map_err(|e| anyhow!("{}", i18n::tr("read_super_failed", &[&e.to_string()])))?;
+            fb.download(&data, None)?;
             let start = Instant::now();
             match fb.run_cmd_check("wipe-super") {
                 Ok(()) => {
@@ -1351,88 +1364,6 @@ fn hint_reboot_to_fastboot(fb: &mut FastbootClient) {
     eprintln!("{}", i18n::t("fastbootd_hint"));
 }
 
-/// 重启到 bootloader / fastboot / fastbootd 后，轮询枚举等待设备重新以 Fastboot 模式出现，
-/// 与原生 fastboot 的 "< waiting for any device >" 行为一致：设备先断开（重启中）再重新枚举。
-/// 等待是**无限**的——用户按 Ctrl-C 中断；这与原生 fastboot 的等待语义一致，也避免
-/// 在慢速重启 / 大镜像设备启动时误判超时。
-///
-/// 就绪判定（兼容两种切换形态）：
-/// - `changed`：出现了**不同于原设备**的 fastboot 候选（如 bootloader 0E8D:201C ->
-///   fastbootd 18D1:4EE0），这是 PID 变化的强信号，立即判定就绪。
-/// - `saw_absent`：设备曾断开后再重连（兼容 PID 不变化的情况，例如已在 fastbootd 内再次
-///   `reboot fastboot` 重启，PID 仍是 18D1:4EE0）。
-/// - 兜底：bootloader 目标已等待超过 8 秒（兼容个别重启后 USB 不主动断开的设备）。
-///
-/// `orig`：发送 reboot 前连接到的设备 (VID,PID)；bootloader 目标传 None（设备以相同
-/// VID/PID 重枚举，改用完整枚举 + serial 精确匹配，见下方分支）。
-fn wait_for_fastboot_return(serial: &Option<String>, target: &str, orig: Option<(u16, u16)>) {
-    let is_fb_target = matches!(target, "fastboot" | "fastbootd");
-    eprintln!("{}", i18n::t("wait_device"));
-    let start = Instant::now();
-    let mut saw_absent = false;
-    // 设备重连为「与原设备相同的 VID/PID」（如 bootloader 0E8D:201C 重启后仍是 bootloader），
-    // 说明已 reboot 但**没有**切换成 fastbootd(18D1:4EE0)。用于区分「重枚举未发生」与「进了 fastbootd」。
-    let mut came_back_as_orig = false;
-    let mut hint_printed = false;
-    loop {
-        // present_any：是否有任意 fastboot 候选出现；changed：是否出现"不同于原设备"的候选。
-        let (present_any, changed) = if is_fb_target {
-            // fastbootd 目标：轻量候选枚举（不打开设备），避免轮询滞后错过重枚举窗口。
-            let cands = FastbootClient::enumerate_candidates();
-            let present_any = !cands.is_empty();
-            let changed =
-                orig.is_some_and(|(ov, op)| cands.iter().any(|(v, p)| !(*v == ov && *p == op)));
-            (present_any, changed)
-        } else {
-            // bootloader 目标：设备以相同 VID/PID 重枚举，用完整枚举 + serial 精确匹配
-            // （轻量候选无 serial，无法区分"残留"与"重枚举后重新出现"）。
-            let present = match FastbootClient::enumerate() {
-                Ok(devs) => match serial {
-                    Some(s) => devs
-                        .iter()
-                        .any(|d| d.serial_number.as_deref() == Some(s.as_str())),
-                    None => !devs.is_empty(),
-                },
-                Err(_) => false,
-            };
-            (present, false)
-        };
-        if present_any {
-            if changed {
-                // fastboot 目标：出现"不同 PID"的 fastboot 候选（bootloader 0E8D:201C ->
-                // fastbootd 18D1:4EE0），是模式切换的强信号，立即判定就绪。绝不依赖
-                // saw_absent/8s 兜底，避免设备重启进 Android 系统(ADB 接口 VID 同为 Google 18D1)
-                // 被误判为已就绪。
-                eprintln!("{}", i18n::t("device_ready"));
-                return;
-            }
-            // 出现了设备但 PID 与原设备一致（设备已重连却仍是 bootloader / 未切到 fastbootd）。
-            // 仅在确实经历过「断开→重连」后才记录，排除初始残留状态。
-            if is_fb_target && saw_absent {
-                came_back_as_orig = true;
-            }
-            // bootloader 目标：设备以相同 VID/PID 重枚举，需先见过断开（排除残留 bootloader）
-            // 或已等待较久（兼容重启后 USB 不主动断开的设备）。
-            if !is_fb_target && (saw_absent || start.elapsed() > std::time::Duration::from_secs(8))
-            {
-                eprintln!("{}", i18n::t("device_ready"));
-                return;
-            }
-        } else {
-            saw_absent = true;
-        }
-        // fastboot 目标：设备重启后未切换成 fastbootd（仍是原 bootloader PID）。提示一次后
-        // 继续无限等待——用户可在设备真正进入 fastbootd 或重连时自动识别并继续。
-        if is_fb_target && came_back_as_orig && !hint_printed {
-            hint_printed = true;
-            eprintln!("{}", i18n::t("fastbootd_fail"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    }
-}
-
-/// 刷写分区：下载镜像 -> 刷写到分区，输出 OKAY + Finished。
-/// 设备拒绝（分区只读 / image 不匹配 / 空间不足等）时按原生 fastboot 格式报错并以退出码 1 结束。
 fn flash_partition(
     fb: &mut FastbootClient,
     partition: &str,
@@ -1513,14 +1444,30 @@ fn do_flashall(
     start_total: Instant,
     opts: &DispatchOpts<'_>,
 ) -> Result<()> {
-    // 1) 确定镜像目录
-    let dir = std::env::var("ANDROID_PRODUCT_OUT").unwrap_or_else(|_| ".".to_string());
+    // 1) 官方会先打印设备版本表头（与是否找到镜像目录无关）。
+    let bootloader_ver = fb.get_var("version-bootloader").unwrap_or_default();
+    let baseband_ver = fb.get_var("version-baseband").unwrap_or_default();
+    let serialno = fb.get_var("serialno").unwrap_or_default();
+    println!("{}", "-".repeat(44));
+    println!("Bootloader Version...: {}", bootloader_ver.trim());
+    println!("Baseband Version.....: {}", baseband_ver.trim());
+    println!("Serial Number........: {}", serialno.trim());
+    println!("{}", "-".repeat(44));
+
+    // 2) 官方语义：镜像目录只来自 $ANDROID_PRODUCT_OUT，未设置则直接报错。
+    let dir = match std::env::var("ANDROID_PRODUCT_OUT") {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("fastboot: error: ANDROID_PRODUCT_OUT not set");
+            process::exit(1);
+        }
+    };
     let dir = std::path::Path::new(&dir);
     if !dir.is_dir() {
         bail!("{}", i18n::tr("img_dir_missing", &[&format!("{dir:?}")]));
     }
 
-    // 2) android-info.txt 检查（简化：require product=... 匹配；文件缺失则跳过）
+    // 3) android-info.txt 检查（简化：require product=... 匹配；文件缺失则跳过）
     let info_path = dir.join("android-info.txt");
     if info_path.is_file()
         && let Ok(text) = fs::read_to_string(&info_path)

@@ -65,7 +65,7 @@ pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 /// Win32 `GUID`。
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct GUID {
     pub data1: u32,
     pub data2: u16,
@@ -512,3 +512,159 @@ const _: () = {
         assert!(size_of::<OVERLAPPED>() == 32);
     }
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{align_of, offset_of, size_of};
+
+    /// 指针宽度决定 SDK 结构是 packed(1) 还是默认对齐，测试按位宽分支。
+    const X64: bool = cfg!(target_pointer_width = "64");
+
+    #[test]
+    fn guid_constants_match_sdk_definition() {
+        // {A5DCBF10-6530-11D2-901F-00C04FB951ED}
+        let g = GUID_DEVINTERFACE_USB_DEVICE;
+        assert_eq!(g.data1, 0xA5DC_BF10);
+        assert_eq!(g.data2, 0x6530);
+        assert_eq!(g.data3, 0x11D2);
+        assert_eq!(g.data4, [0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED]);
+
+        // {F18A0E88-C30C-11D0-8815-00A0C906BED8}
+        let h = GUID_DEVINTERFACE_USB_HUB;
+        assert_eq!(h.data1, 0xF18A_0E88);
+        assert_eq!(h.data2, 0xC30C);
+        assert_eq!(h.data3, 0x11D0);
+        assert_eq!(h.data4, [0x88, 0x15, 0x00, 0xA0, 0xC9, 0x06, 0xBE, 0xD8]);
+    }
+
+    #[test]
+    fn win32_constants_match_sdk() {
+        // setupapi.h
+        assert_eq!(DIGCF_PRESENT, 0x0000_0002);
+        assert_eq!(DIGCF_DEVICEINTERFACE, 0x0000_0010);
+        // usbioctl.h / usb.h
+        assert_eq!(USB_DEVICE_DESCRIPTOR_TYPE, 1);
+        assert_eq!(USB_CONFIGURATION_DESCRIPTOR_TYPE, 2);
+        assert_eq!(USB_STRING_DESCRIPTOR_TYPE, 3);
+        assert_eq!(USB_INTERFACE_DESCRIPTOR_TYPE, 4);
+        assert_eq!(USB_ENDPOINT_DESCRIPTOR_TYPE, 5);
+        // CTL_CODE(USB_DEVICE_TYPE(0x22), 0x04/0x02, METHOD_BUFFERED, FILE_ANY_ACCESS)
+        assert_eq!(IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, 0x0022_0410);
+        assert_eq!(IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, 0x0022_0448);
+        // winnt.h / winbase.h
+        assert_eq!(INVALID_HANDLE_VALUE, -1isize as HANDLE);
+        assert_eq!(GENERIC_READ, 0x8000_0000);
+        assert_eq!(GENERIC_WRITE, 0x4000_0000);
+        assert_eq!(OPEN_EXISTING, 3);
+        assert_eq!(FILE_FLAG_OVERLAPPED, 0x4000_0000);
+    }
+
+    #[test]
+    fn fixed_layout_unaffected_by_pointer_width() {
+        assert_eq!(size_of::<GUID>(), 16);
+        assert_eq!(align_of::<GUID>(), 4);
+        assert_eq!(size_of::<DEVPROPKEY>(), 20); // 16 + 4，无尾部填充
+        assert_eq!(size_of::<USB_DEVICE_DESCRIPTOR>(), 18);
+        assert_eq!(size_of::<USB_ENDPOINT_DESCRIPTOR>(), 7);
+        assert_eq!(size_of::<USB_PIPE_INFO>(), 11);
+        assert_eq!(size_of::<USB_STRING_DESCRIPTOR>(), 4);
+        assert_eq!(size_of::<USB_DESCRIPTOR_REQUEST_0>(), 8);
+        assert_eq!(size_of::<USB_DESCRIPTOR_REQUEST>(), 13);
+        assert_eq!(size_of::<USB_INTERFACE_DESCRIPTOR>(), 9);
+        assert_eq!(size_of::<WINUSB_PIPE_INFORMATION>(), 12);
+    }
+
+    /// 这个结构的尺寸直接决定传给 `SetupDiGetDeviceInterfaceDetailW` 的 `cbSize`：
+    /// x86 = 6（4 字节 cbSize + 2 字节首字符，packed），x64 = 8（补齐到 4 字节对齐）。
+    /// 传错会得到 `ERROR_INVALID_USER_BUFFER`，是 SetupAPI 最常见的失败原因。
+    #[test]
+    fn detail_data_cbsize_is_6_on_x86_and_8_on_x64() {
+        let expect = if X64 { 8 } else { 6 };
+        assert_eq!(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>(), expect);
+        assert_eq!(offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath), 4);
+    }
+
+    #[test]
+    fn setupapi_struct_layouts_match_sdk() {
+        assert_eq!(offset_of!(SP_DEVICE_INTERFACE_DATA, InterfaceClassGuid), 4);
+        assert_eq!(offset_of!(SP_DEVICE_INTERFACE_DATA, Flags), 20);
+        assert_eq!(offset_of!(SP_DEVINFO_DATA, ClassGuid), 4);
+        assert_eq!(offset_of!(SP_DEVINFO_DATA, DevInst), 20);
+        assert_eq!(offset_of!(SP_DEVINFO_DATA, Reserved), 24);
+
+        if X64 {
+            // Windows x64：Reserved(ULONG_PTR) 8 字节对齐，结构 32 字节
+            assert_eq!(size_of::<SP_DEVICE_INTERFACE_DATA>(), 32);
+            assert_eq!(size_of::<SP_DEVINFO_DATA>(), 32);
+            assert_eq!(size_of::<OVERLAPPED>(), 32);
+        } else {
+            // Windows x86：SDK 用 1 字节紧凑排列，结构 28 字节
+            assert_eq!(size_of::<SP_DEVICE_INTERFACE_DATA>(), 28);
+            assert_eq!(size_of::<SP_DEVINFO_DATA>(), 28);
+            assert_eq!(size_of::<OVERLAPPED>(), 20);
+        }
+    }
+
+    /// `USB_NODE_CONNECTION_INFORMATION_EX` 是 packed(1)，字段偏移必须逐字节吻合；
+    /// 若退化为默认对齐，`NumberOfOpenPipes`/`ConnectionStatus` 会整体错位，
+    /// 导致 hub 端口扫描永远匹配不到设备。
+    #[test]
+    fn usb_node_connection_info_ex_field_offsets() {
+        use USB_NODE_CONNECTION_INFORMATION_EX as T;
+        assert_eq!(offset_of!(T, DeviceDescriptor), 4);
+        assert_eq!(offset_of!(T, CurrentConfigurationValue), 22);
+        assert_eq!(offset_of!(T, Speed), 23);
+        assert_eq!(offset_of!(T, DeviceIsHub), 24);
+        assert_eq!(offset_of!(T, DeviceAddress), 25);
+        assert_eq!(offset_of!(T, NumberOfOpenPipes), 27);
+        assert_eq!(offset_of!(T, ConnectionStatus), 31);
+        assert_eq!(offset_of!(T, PipeList), 35);
+        assert_eq!(size_of::<T>(), 46);
+    }
+
+    /// 真正调用一次 SetupAPI：验证声明可链接、参数 ABI 正确、返回后可安全销毁。
+    /// 无 USB 设备时应返回 INVALID_HANDLE_VALUE 或空设备集，但**不能崩溃**。
+    #[test]
+    fn setupapi_enumeration_smoke() {
+        let dev_info = unsafe {
+            SetupDiGetClassDevsW(
+                &GUID_DEVINTERFACE_USB_DEVICE,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+        };
+        assert_eq!(size_of::<HDEVINFO>(), size_of::<usize>());
+
+        if dev_info == -1 {
+            // 无该接口类（或权限不足）：合法返回，错误码应非 0。
+            assert_ne!(unsafe { GetLastError() }, 0);
+            return;
+        }
+        // 枚举到多少算多少，关键是不越界、不崩。
+        let mut index = 0u32;
+        loop {
+            let mut data: SP_DEVICE_INTERFACE_DATA = unsafe { core::mem::zeroed() };
+            data.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            let ok = unsafe {
+                SetupDiEnumDeviceInterfaces(
+                    dev_info,
+                    core::ptr::null(),
+                    &GUID_DEVINTERFACE_USB_DEVICE,
+                    index,
+                    &mut data,
+                )
+            };
+            if ok == 0 {
+                break;
+            }
+            // x86 下该结构是 packed(1)，先按值复制再比较，避免对字段取未对齐引用。
+            let guid = data.InterfaceClassGuid;
+            assert_eq!(guid, GUID_DEVINTERFACE_USB_DEVICE);
+            index += 1;
+            assert!(index < 4096, "枚举索引异常增长");
+        }
+        unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+    }
+}

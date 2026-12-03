@@ -138,6 +138,9 @@ pub struct FastbootClient {
     transport: Transport,
     max_out: usize,
     max_in: usize,
+    /// `max-download-size` 缓存。官方 fastboot 只在会话开始时查询一次，
+    /// 这里同样缓存，避免每条命令前重复 getvar（也保证与官方的命令序列一致）。
+    max_download: Option<u32>,
     /// 连接时记录的设备 VID/PID，用于 reboot 后判断"是否已切换到不同 PID 的新模式"。
     pub(crate) vid: u16,
     pub(crate) pid: u16,
@@ -180,6 +183,7 @@ impl FastbootClient {
             transport: Transport::Tcp(t),
             max_out: 1 << 20,
             max_in: 1 << 20,
+            max_download: None,
             vid: 0,
             pid: 0,
         })
@@ -464,7 +468,8 @@ impl FastbootClient {
             }
             Err(crate::fstoolkit::image::sparse::SparseError::NotSparse) => {
                 self.maybe_resize_for_flash(partition, image_data.len() as u64)?;
-                self.flash_raw(partition, image_data, block, progress)
+                let data = self.trim_avb_footer(partition, image_data);
+                self.flash_raw(partition, data, block, progress)
             }
             Err(e) => bail!("sparse 镜像解析失败: {e}"),
         }
@@ -581,37 +586,14 @@ impl FastbootClient {
     }
 
     /// 下载内核（及可选 ramdisk）到 buffer 后发送 `boot`，不刷写分区。
-    /// 下载 kernel / ramdisk / second 并从 RAM 启动（不刷写）。
+    /// 从 RAM 启动已打包好的 boot 镜像（不刷写）。
     ///
-    /// 协议（AOSP fastboot）：`boot:<kernel_size>:<ramdisk_size>:<second_size>`
-    /// → 设备回 `DATA<max>` → 主机连续下发三段数据 → `OKAY`。
-    /// 注意：不能拆成多次 `download:` 再发裸 `boot`，那样设备收不到各段长度。
-    pub fn boot(
-        &mut self,
-        kernel: &[u8],
-        ramdisk: Option<&[u8]>,
-        second: Option<&[u8]>,
-    ) -> Result<()> {
-        let rd: &[u8] = ramdisk.unwrap_or(&[]);
-        let sd: &[u8] = second.unwrap_or(&[]);
-        let total = kernel.len() + rd.len() + sd.len();
-        let block = self.safe_block_size();
-        self.max_out = block;
-        let cmd = format!(
-            "boot:{:08x}:{:08x}:{:08x}",
-            kernel.len(),
-            rd.len(),
-            sd.len()
-        );
-        let mut dl = self.start_command_download(&cmd, total as u32, None)?;
-        dl.send_all(kernel)?;
-        if !rd.is_empty() {
-            dl.send_all(rd)?;
-        }
-        if !sd.is_empty() {
-            dl.send_all(sd)?;
-        }
-        dl.finish()
+    /// 官方 fastboot 的实现是「先 `download:<size>` 下发整包，再发送裸 `boot`」，
+    /// 而不是 `boot:<kernel>:<ramdisk>:<second>`——后者是部分实现（含旧版本本文
+    /// 实现）的误用，真实设备只认前者。
+    pub fn boot(&mut self, image: &[u8]) -> Result<()> {
+        self.download(image, None)?;
+        self.run_cmd_check("boot")
     }
 
     /// 创建动态分区，size 对齐到 `erase-block-size`。
@@ -730,10 +712,11 @@ impl FastbootClient {
 
     /// 用「结构前缀 + 其余全零」封装 sparse 后刷写：先 erase 清旧数据，再只写结构块
     /// （`allow_dont_care=false` 用 FILL(0) 写零，规避部分设备拒绝 DONT_CARE 的问题）。
+    /// 把主机侧生成的最小文件系统前缀以 sparse 形式刷入。
+    ///
+    /// 与官方 `format` 一致：**不先 erase**（官方在 bootloader 模式下直接用
+    /// mke2fs 生成镜像后 download+flash，擦除会多一次设备往返）。
     fn flash_sparse_from_prefix(&mut self, partition: &str, prefix: &[u8]) -> Result<()> {
-        if let Err(e) = self.erase(partition) {
-            debug!("format 前 erase {partition} 失败（忽略，继续写结构）: {e}");
-        }
         let mut sparse = Vec::new();
         crate::fstoolkit::image::sparse::SparseImage::write_partition_sparse(
             prefix,
@@ -743,6 +726,48 @@ impl FastbootClient {
             false,
         )?;
         self.flash(partition, &sparse, None, None)
+    }
+
+    /// 官方行为：镜像大于分区、且尾部带 AVB footer 时，只刷 `original_image_size`
+    /// 指定的部分（footer 属于校验信息，不该写进分区）。
+    ///
+    /// AVB footer 固定 64 字节，结尾 magic 为 `AVBf`，`original_image_size`
+    /// 位于其偏移 12 处（u64 大端）。
+    fn trim_avb_footer<'a>(&mut self, partition: &str, data: &'a [u8]) -> &'a [u8] {
+        if data.len() < 64 {
+            return data;
+        }
+        let part_size = match self.get_var(&format!("partition-size:{partition}")) {
+            Ok(s) => match Self::parse_size(&s) {
+                Some(v) if v > 0 => v,
+                _ => return data,
+            },
+            Err(_) => return data,
+        };
+        if (data.len() as u64) <= part_size {
+            return data;
+        }
+        let footer = &data[data.len() - 64..];
+        if &footer[0..4] != b"AVBf" {
+            return data;
+        }
+        let orig = u64::from_be_bytes([
+            footer[12], footer[13], footer[14], footer[15], footer[16], footer[17], footer[18],
+            footer[19],
+        ]);
+        if orig == 0 || orig > part_size || orig as usize >= data.len() {
+            return data;
+        }
+        // 与官方 fastboot 相同的告警文本（分区名去掉槽位后缀）。
+        let base = partition
+            .strip_suffix("_a")
+            .or_else(|| partition.strip_suffix("_b"))
+            .unwrap_or(partition);
+        eprintln!(
+            "Warning: skip copying {base} image avb footer ({base} partition size: {part_size}, {base} image size: {}).",
+            data.len()
+        );
+        &data[..orig as usize]
     }
 
     fn flash_raw(
@@ -854,24 +879,33 @@ impl FastbootClient {
         Ok(())
     }
 
+    /// 查询并缓存 `max-download-size`（官方只在会话开始时查一次）。
+    fn query_max_download(&mut self) -> u32 {
+        if let Some(v) = self.max_download {
+            return v;
+        }
+        let v = match self.get_var("max-download-size") {
+            Ok(s) => Self::parse_size(&s).unwrap_or(0) as u32,
+            Err(_) => 0,
+        };
+        self.max_download = Some(v);
+        v
+    }
+
     fn safe_block_size(&mut self) -> usize {
         const DEFAULT: usize = 4 * 1024 * 1024;
         const MIN: usize = 256 * 1024;
         const MAX: usize = 16 * 1024 * 1024;
-        match self.get_var("max-download-size") {
-            Ok(s) => {
-                let v = Self::parse_size(&s).unwrap_or(DEFAULT as u64);
-                v.clamp(MIN as u64, MAX as u64) as usize
-            }
-            Err(_) => DEFAULT,
+        let v = self.query_max_download();
+        if v == 0 {
+            DEFAULT
+        } else {
+            (v as usize).clamp(MIN, MAX)
         }
     }
 
     fn max_download_size(&mut self) -> u32 {
-        match self.get_var("max-download-size") {
-            Ok(s) => Self::parse_size(&s).unwrap_or(0) as u32,
-            Err(_) => 0,
-        }
+        self.query_max_download()
     }
 
     fn parse_size(s: &str) -> Option<u64> {
@@ -1097,6 +1131,7 @@ mod windows_connect {
             },
             max_out: 1024 * 1024,
             max_in: 1024 * 1024,
+            max_download: None,
             vid,
             pid,
         }
@@ -1706,6 +1741,7 @@ mod windows_connect {
                         },
                         max_out: 1024 * 1024,
                         max_in: 1024 * 1024,
+                        max_download: None,
                         vid: info.vendor_id,
                         pid: info.product_id,
                     });

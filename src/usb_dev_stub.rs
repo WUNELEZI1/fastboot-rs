@@ -119,12 +119,7 @@ impl WinUsbFastbootClient {
         Err(unsupported())
     }
 
-    pub fn boot(
-        &mut self,
-        _kernel: &[u8],
-        _ramdisk: Option<&[u8]>,
-        _second: Option<&[u8]>,
-    ) -> Result<()> {
+    pub fn boot(&mut self, _image: &[u8]) -> Result<()> {
         Err(unsupported())
     }
 

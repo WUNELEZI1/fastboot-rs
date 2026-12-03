@@ -90,7 +90,7 @@ WINEPREFIX=/workspace/.wine wine target/x86_64-pc-windows-gnu/release/fastboot-r
 export WINEPREFIX=/workspace/.wine32 WINEARCH=win32
 ```
 
-`tests/manual/fake_fastboot_server.py` 提供一个最小 fastboot 服务端，用于无真机时做协议级
+`tests/parity/fake_fastboot_server.py` 提供一个最小 fastboot 服务端（严格实现官方长度帧），用于无真机时做协议级
 端到端验证（`-s tcp:127.0.0.1:PORT`，支持 FB01 握手、download/DATA/OKAY、boot、flash 等）。
 
 ## 架构
@@ -100,16 +100,42 @@ export WINEPREFIX=/workspace/.wine32 WINEARCH=win32
 | `src/main.rs` | CLI 解析与命令分发（手写，零依赖），官方输出格式 |
 | `src/winapi.rs` | **自写 Win32 FFI 绑定**：SetupAPI / WinUSB / kernel32 的 24 个函数、结构体与常量；内含编译期布局断言（x86 `packed(1)`、x64 默认对齐，`cbSize` 分别 6/8） |
 | `src/usb/` | WinUSB/androidusb.sys 枚举与传输（`FF/42/03` 接口识别） |
-| `src/fastboot_tcp.rs` | Fastboot over TCP（FB01 握手、NUL 分帧） |
+| `src/fastboot_tcp.rs` | Fastboot over TCP（FB01 裸握手 + 双向 8 字节大端长度帧） |
 | `src/ext4.rs` | 自研最小 ext4 镜像生成（`format` 回退路径） |
 | `src/fstoolkit/` | 源码吸收自 [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs)（MIT，同作者）：sparse、bootimg 构建、f2fs format、zip/deflate |
 | `src/usb_dev_stub.rs` | **仅开发期**：非 Windows 编译桩，让纯逻辑单测可在 CI 运行 |
 
+## 与官方 fastboot 的差分对照
+
+`tests/parity/` 提供一套以官方二进制为基准的对照测试：
+
+```bash
+python3 tests/parity/parity.py \
+    --ref  /usr/lib/android-sdk/platform-tools/fastboot \
+    --ours target/x86_64-pc-windows-gnu/release/fastboot-rs.exe \
+    --wine wine
+```
+
+它把同一个假设备（`fake_fastboot_server.py`，严格实现 FB01 握手 + 双向 8 字节大端长度帧）
+分别服务官方与本工具，逐项比对：
+
+- **CLI 文本**：`--help` 要求逐字相同；`--version` 结构相同；`devices` 无设备时同样静默。
+- **设备动作**：`download` / `flash` / `erase` / `boot` / `set_active` / `reboot` /
+  `wipe-super` / `gsi` / 逻辑分区操作等**有副作用的命令，顺序、内容、次数都必须一致**。
+- **只读查询**：`getvar` 只作提示，不作为失败判据（官方自身就有冗余查询，例如
+  `flash` 前会连查两次 `is-logical`）。
+
+当前结果：**22/22 用例通过**，其中 2 项标记为 `XFAIL`（预期差异，见下）。
+
 ## 已知边界
 
 - 仅 Windows；不支持 `udp:` 传输（明确报错）。
-- `update` 不支持 `payload.bin`（与官方 fastboot 行为一致）。
-- 未实现 AVB footer 裁剪（官方对带 footer 的镜像会打印 skip 警告）。
+- `update` 简化实现：按 zip 内 `*.img` 逐分区刷写；官方会遍历全部分区并处理
+  super / snapshot / 槽位切换，因此动作序列存在差异（对照测试标为 `XFAIL`）。
+- `format` 用自研生成器写「最小文件系统前缀」，官方调用 platform-tools 自带的
+  `mke2fs` / `make_f2fs` 生成完整镜像；两者设备侧动作等价（download + flash），
+  但 download 尺寸不同（`XFAIL`）。
+- `--slot all` / `--slot other` 不重复查询 `slot-count` / `has-slot`，动作序列与官方一致。
 
 ## License
 

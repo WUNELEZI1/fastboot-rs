@@ -1,8 +1,13 @@
 //! Fastboot over TCP（对应官方 `-s tcp:HOST[:PORT]`）。
 //!
-//! 与 USB 后端共用同一套协议层：字节流完全一致，区别只在传输与响应分帧。
-//! 响应按 fastboot 规范以 NUL 结尾；读超时且已收到完整状态行时视为本次响应结束
-//! （部分设备/实现不补 NUL）。UDP 见 [`unsupported_udp`]。
+//! 与 USB 后端共用同一套协议层，区别只在传输分帧：
+//!
+//! - 连接建立后先交换 4 字节裸消息 `FB01`（**不带**长度前缀）；
+//! - 之后**每条消息**（命令、数据、响应）都是 `[u64 大端长度][payload]`，双向一致。
+//!
+//! 这与 AOSP `fastboot/tcp.cpp` 的 `TcpTransport::Write/Read` 一致：命令不带 NUL
+//! 终止符，长度由帧头给出；payload 内部的响应文本（`OKAY...`）仍按协议保留结尾 NUL。
+//! UDP 见 [`unsupported_udp`]。
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -12,8 +17,12 @@ use crate::error::{Error, Result};
 
 /// 默认端口：官方 fastboot 对 `tcp:host` 缺省使用 5554（emulator 控制台端口 + 1）。
 const DEFAULT_TCP_PORT: u16 = 5554;
-/// 单次响应读取上限，防御异常实现导致无限累积。
-const MAX_RESPONSE: usize = 1 << 20;
+/// 单帧上限，防御异常实现导致巨量分配。
+const MAX_FRAME: usize = 1 << 30;
+/// 单次 socket 读超时；超时后重试，直到累计超过 [`MAX_IDLE_ROUNDS`]。
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// 空转重试轮数（约 120 秒），与 USB 路径的重试耐心保持一致。
+const MAX_IDLE_ROUNDS: u32 = 60;
 
 /// 解析 `tcp:host[:port]`，返回 (host, port)。
 pub fn parse_tcp_spec(spec: &str) -> Result<(String, u16)> {
@@ -53,11 +62,9 @@ pub fn unsupported_udp(spec: &str) -> Error {
     ))
 }
 
-/// TCP 传输：持有连接与未消费的响应字节。
+/// TCP 传输：所有消息均为长度帧（仅 `FB01` 握手是裸 4 字节）。
 pub struct TcpFastboot {
     stream: TcpStream,
-    /// 已从 socket 读出但尚未被上层消费的字节（可能包含多条响应）。
-    pending: Vec<u8>,
 }
 
 impl TcpFastboot {
@@ -70,20 +77,22 @@ impl TcpFastboot {
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| Error::msg(format!("连接 {host}:{port} 失败: {e}")))?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(READ_TIMEOUT))
             .map_err(|e| Error::msg(format!("设置读超时失败: {e}")))?;
         stream
             .set_nodelay(true)
-            .map_err(|e| Error::msg(format!("设置 TCP_NODELAY 失败: {e}")))?;
-        let mut me = Self {
-            stream,
-            pending: Vec::new(),
-        };
-        // 与官方一致：TCP/UDP fastboot 先交换 4 字节初始化消息 "FB01"。
-        me.send(b"FB01")?;
-        let mut hello = [0u8; 4];
+            .map_err(|_| Error::msg("设置 TCP_NODELAY 失败"))?;
+
+        let mut me = Self { stream };
+        // 初始化消息是 4 字节裸 payload，不带长度前缀（AOSP tcp.cpp 行为）。
         me.stream
-            .read_exact(&mut hello)
+            .write_all(b"FB01")
+            .map_err(|e| Error::msg(format!("发送 TCP 初始化消息失败: {e}")))?;
+        me.stream
+            .flush()
+            .map_err(|e| Error::msg(format!("TCP flush 失败: {e}")))?;
+        let mut hello = [0u8; 4];
+        me.read_exact_retry(&mut hello)
             .map_err(|e| Error::msg(format!("读取 TCP 初始化响应失败: {e}")))?;
         if &hello != b"FB01" {
             return Err(Error::msg(
@@ -93,54 +102,70 @@ impl TcpFastboot {
         Ok(me)
     }
 
-    /// 发送一段协议字节（命令或数据）。
+    /// 发送一条消息（命令或数据），统一加 8 字节大端长度前缀。
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
-        self.stream
-            .write_all(data)
-            .map_err(|e| Error::msg(format!("TCP 写入失败: {e}")))?;
-        self.stream
-            .flush()
-            .map_err(|e| Error::msg(format!("TCP flush 失败: {e}")))?;
-        Ok(())
+        self.send_frame(data)
     }
 
-    /// 读取一条完整响应（含结尾 NUL，若有）。
-    ///
-    /// 分帧规则：
-    /// - 已有 NUL → 取到 NUL（含）为止；
-    /// - 读超时但已收到至少 4 字节状态 → 视为该条响应结束（兼容不补 NUL 的实现）；
-    /// - 连接被对端关闭 → 已收到状态则返回，否则报错。
+    fn send_frame(&mut self, data: &[u8]) -> Result<()> {
+        let len = (data.len() as u64).to_be_bytes();
+        self.stream
+            .write_all(&len)
+            .and_then(|_| self.stream.write_all(data))
+            .and_then(|_| self.stream.flush())
+            .map_err(|e| Error::msg(format!("TCP 写入失败: {e}")))
+    }
+
+    /// 读取一条完整响应帧（payload 原样返回，可能带结尾 NUL）。
     pub fn read_response(&mut self) -> Result<Vec<u8>> {
-        loop {
-            if let Some(pos) = self.pending.iter().position(|&b| b == 0) {
-                let resp: Vec<u8> = self.pending.drain(..=pos).collect();
-                return Ok(resp);
-            }
-            if self.pending.len() > MAX_RESPONSE {
-                return Err(Error::msg("响应过长，可能不是 fastboot 服务端"));
-            }
-            let mut tmp = [0u8; 4096];
-            match self.stream.read(&mut tmp) {
+        let mut len_buf = [0u8; 8];
+        self.read_exact_retry(&mut len_buf)?;
+        let len = u64::from_be_bytes(len_buf);
+        // 必须在 u64 域比较：32 位下 `len as usize` 会把 >4 GiB 截断成小值，
+        // 从而绕过检查并造成长度错位。
+        if len > MAX_FRAME as u64 {
+            return Err(Error::msg(format!(
+                "响应帧长度异常（{len} 字节），可能不是 fastboot 服务端"
+            )));
+        }
+        let mut payload = vec![0u8; len as usize];
+        self.read_exact_retry(&mut payload)?;
+        Ok(payload)
+    }
+
+    /// `read_exact` + 空闲超时重试：设备在慢速链路/擦除后可能短时间内无数据。
+    fn read_exact_retry(&mut self, buf: &mut [u8]) -> Result<()> {
+        let mut got = 0usize;
+        let mut idle = 0u32;
+        while got < buf.len() {
+            match self.stream.read(&mut buf[got..]) {
                 Ok(0) => {
-                    if self.pending.len() >= 4 {
-                        return Ok(std::mem::take(&mut self.pending));
-                    }
-                    return Err(Error::msg("TCP 连接被对端关闭"));
+                    return Err(Error::msg(if got == 0 {
+                        "TCP 连接被对端关闭"
+                    } else {
+                        "TCP 连接在帧中途被关闭"
+                    }));
                 }
-                Ok(n) => self.pending.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    got += n;
+                    idle = 0;
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    if self.pending.len() >= 4 {
-                        return Ok(std::mem::take(&mut self.pending));
+                    idle += 1;
+                    if idle > MAX_IDLE_ROUNDS {
+                        return Err(Error::msg("TCP 读取超时（设备无响应）"));
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(Error::msg(format!("TCP 读取失败: {e}"))),
             }
         }
+        Ok(())
     }
 
     pub fn close(&mut self) {
@@ -172,54 +197,114 @@ mod tests {
         assert!(unsupported_udp("udp:1.2.3.4:5").to_string().contains("UDP"));
     }
 
-    /// 起一个最小 fastboot 服务端，验证「命令 → 响应」与「下载 → OKAY」分帧。
+    // ---- 测试用最小服务端：与 AOSP 一致的长度帧 ----
+
+    fn read_frame(sock: &mut TcpStream) -> Vec<u8> {
+        let mut len = [0u8; 8];
+        sock.read_exact(&mut len).unwrap();
+        let n = u64::from_be_bytes(len) as usize;
+        let mut buf = vec![0u8; n];
+        sock.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    fn write_frame(sock: &mut TcpStream, data: &[u8]) {
+        sock.write_all(&(data.len() as u64).to_be_bytes()).unwrap();
+        sock.write_all(data).unwrap();
+    }
+
     #[test]
-    fn client_server_handshake_and_download() {
+    fn frames_are_u64_be_length_prefixed() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            // 0) FB01 初始化握手
-            let n = sock.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"FB01");
+
+            // 0) FB01：裸 4 字节，不带长度前缀
+            let mut hello = [0u8; 4];
+            sock.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, b"FB01");
             sock.write_all(b"FB01").unwrap();
-            // 1) getvar:version
-            let n = sock.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"getvar:version");
-            sock.write_all(b"OKAY0.4\0").unwrap();
-            // 2) download:00000010 → DATA0010 → 16 字节 → OKAY
-            let n = sock.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"download:00000010");
-            sock.write_all(b"DATA0010\0").unwrap();
-            let mut acc = 0usize;
-            while acc < 16 {
-                let n = sock.read(&mut buf).unwrap();
-                acc += n;
-            }
-            sock.write_all(b"OKAY\0").unwrap();
-            // 3) flash:boot → OKAY
-            let n = sock.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"flash:boot");
-            sock.write_all(b"OKAY\0").unwrap();
+
+            // 1) 命令必须带 8 字节大端长度
+            let cmd = read_frame(&mut sock);
+            assert_eq!(cmd, b"getvar:version");
+            write_frame(&mut sock, b"OKAY0.4\0");
+
+            // 2) download 命令 + 数据帧 + OKAY
+            let cmd = read_frame(&mut sock);
+            assert_eq!(cmd, b"download:00000010");
+            write_frame(&mut sock, b"DATA0010\0");
+            let payload = read_frame(&mut sock);
+            assert_eq!(payload.len(), 16);
+            assert_eq!(payload, vec![0xABu8; 16]);
+            write_frame(&mut sock, b"OKAY\0");
+
+            // 3) flash
+            let cmd = read_frame(&mut sock);
+            assert_eq!(cmd, b"flash:boot");
+            write_frame(&mut sock, b"OKAY\0");
         });
 
         let mut c = TcpFastboot::connect("127.0.0.1", port).unwrap();
         c.send(b"getvar:version").unwrap();
-        let r = c.read_response().unwrap();
-        assert_eq!(r, b"OKAY0.4\0");
+        assert_eq!(c.read_response().unwrap(), b"OKAY0.4\0");
 
         c.send(b"download:00000010").unwrap();
-        let r = c.read_response().unwrap();
-        assert_eq!(r, b"DATA0010\0");
+        assert_eq!(c.read_response().unwrap(), b"DATA0010\0");
         c.send(&[0xABu8; 16]).unwrap();
-        let r = c.read_response().unwrap();
-        assert_eq!(r, b"OKAY\0");
+        assert_eq!(c.read_response().unwrap(), b"OKAY\0");
 
         c.send(b"flash:boot").unwrap();
-        let r = c.read_response().unwrap();
-        assert_eq!(r, b"OKAY\0");
+        assert_eq!(c.read_response().unwrap(), b"OKAY\0");
+        server.join().unwrap();
+    }
+
+    /// 帧头字节序必须是**大端**（与官方一致）；小端会被对端解析成天文数字长度。
+    #[test]
+    fn frame_header_is_big_endian() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 4];
+            sock.read_exact(&mut hello).unwrap();
+            sock.write_all(b"FB01").unwrap();
+
+            let mut raw = [0u8; 8];
+            sock.read_exact(&mut raw).unwrap();
+            // 20 字节命令 → 00 00 00 00 00 00 00 14
+            assert_eq!(raw, [0, 0, 0, 0, 0, 0, 0, 20]);
+            let mut body = vec![0u8; 20];
+            sock.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"getvar:has-slot:boot");
+            write_frame(&mut sock, b"OKAYyes\0");
+        });
+
+        let mut c = TcpFastboot::connect("127.0.0.1", port).unwrap();
+        c.send(b"getvar:has-slot:boot").unwrap();
+        assert_eq!(c.read_response().unwrap(), b"OKAYyes\0");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_frame_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 4];
+            sock.read_exact(&mut hello).unwrap();
+            sock.write_all(b"FB01").unwrap();
+            // 声称 4 GiB
+            sock.write_all(&(4u64 * 1024 * 1024 * 1024).to_be_bytes())
+                .unwrap();
+        });
+
+        let mut c = TcpFastboot::connect("127.0.0.1", port).unwrap();
+        let err = c.read_response().unwrap_err().to_string();
+        assert!(err.contains("长度异常"), "unexpected: {err}");
         server.join().unwrap();
     }
 }
