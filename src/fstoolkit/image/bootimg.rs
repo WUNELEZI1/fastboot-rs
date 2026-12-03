@@ -65,7 +65,7 @@ impl Version {
         matches!(self, Self::V0 | Self::V1 | Self::V2)
     }
 
-    fn default_header_size(self) -> u32 {
+    pub fn default_header_size(self) -> u32 {
         match self {
             Self::V0 => V0_HEADER_SIZE,
             Self::V1 => 1648,

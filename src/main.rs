@@ -27,6 +27,7 @@ macro_rules! anyhow {
 
 mod error;
 mod ext4;
+mod fastboot_tcp;
 mod fstoolkit;
 mod i18n;
 mod imagetool;
@@ -86,6 +87,21 @@ fn run() -> Result<i32> {
     let mut disable_verity = false; // --disable-verity
     let mut disable_verification = false; // --disable-verification
     let mut skip_reboot = false; // --skip-reboot
+    // 与原版 fastboot 对齐的其余选项
+    let mut force = false; // --force
+    let mut skip_secondary = false; // --skip-secondary
+    let mut fs_options: Option<String> = None; // --fs-options
+    let mut unbuffered = false; // --unbuffered
+    let mut dtb_path: Option<String> = None; // --dtb
+    let mut page_size: Option<String> = None; // --page-size
+    let mut header_version: Option<String> = None; // --header-version
+    let mut os_version: Option<String> = None; // --os-version
+    let mut os_patch_level: Option<String> = None; // --os-patch-level
+    let mut kernel_offset: Option<String> = None; // --kernel-offset
+    let mut ramdisk_offset: Option<String> = None; // --ramdisk-offset
+    let mut tags_offset: Option<String> = None; // --tags-offset
+    let mut dtb_offset: Option<String> = None; // --dtb-offset
+    let mut format_inline: Option<String> = None; // format[:FS[:SIZE]] 内联语法
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -153,6 +169,93 @@ fn run() -> Result<i32> {
             i += 1;
         } else if a == "--skip-reboot" {
             skip_reboot = true;
+            i += 1;
+        } else if a == "--force" {
+            force = true;
+            i += 1;
+        } else if a == "--skip-secondary" {
+            skip_secondary = true;
+            i += 1;
+        } else if a == "--unbuffered" {
+            unbuffered = true;
+            i += 1;
+        } else if a == "--fs-options" {
+            fs_options = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--fs-options", i18n::t("n_option"))),
+            );
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--fs-options=") {
+            fs_options = Some(v.to_string());
+            i += 1;
+        } else if a == "--dtb" {
+            dtb_path = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--dtb", i18n::t("n_file"))),
+            );
+            i += 2;
+        } else if a == "--page-size" {
+            page_size = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--page-size", i18n::t("n_size"))),
+            );
+            i += 2;
+        } else if a == "--header-version" {
+            header_version = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--header-version", i18n::t("n_version"))),
+            );
+            i += 2;
+        } else if a == "--os-version" {
+            os_version = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--os-version", i18n::t("n_version"))),
+            );
+            i += 2;
+        } else if a == "--os-patch-level" {
+            os_patch_level = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--os-patch-level", i18n::t("n_date"))),
+            );
+            i += 2;
+        } else if a == "--kernel-offset" {
+            kernel_offset = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--kernel-offset", i18n::t("n_address"))),
+            );
+            i += 2;
+        } else if a == "--ramdisk-offset" {
+            ramdisk_offset = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--ramdisk-offset", i18n::t("n_address"))),
+            );
+            i += 2;
+        } else if a == "--tags-offset" {
+            tags_offset = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--tags-offset", i18n::t("n_address"))),
+            );
+            i += 2;
+        } else if a == "--dtb-offset" {
+            dtb_offset = Some(
+                raw.get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| missing("--dtb-offset", i18n::t("n_address"))),
+            );
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("format:") {
+            // 官方内联语法：format[:FS_TYPE[:SIZE]] PARTITION
+            format_inline = Some(v.to_string());
+            positionals.push("format".to_string());
             i += 1;
         } else if a == "--set-active" {
             // --set-active 后可能跟槽位（--set-active=b）或独立参数
@@ -263,6 +366,9 @@ fn run() -> Result<i32> {
         | "wait-for-recovery"
         | "wait-for-disconnect"
         | "flashall"
+        | "flash:raw"
+        | "update"
+        | "wipe-super"
         | "update-super"
         | "gsi"
         | "snapshot-update"
@@ -319,7 +425,62 @@ fn run() -> Result<i32> {
         do_wipe(&mut fb, Instant::now())?;
     }
 
+    // --slot other：解析为「非当前槽位」；--slot all：对两个槽位各执行一次。
+    if slot.as_deref() == Some("other") {
+        let cur = fb
+            .get_var("current-slot")
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('_')
+            .to_string();
+        let other = if cur == "b" { "a" } else { "b" };
+        slot = Some(other.to_string());
+    }
+
     let start_total = Instant::now();
+    if slot.as_deref() == Some("all") {
+        let mut target_slots: Vec<Option<String>> =
+            vec![Some("a".to_string()), Some("b".to_string())];
+        // flashall 自身会遍历槽位，这里只跑一次即可（避免每槽重复整包）。
+        if sub == "flashall" {
+            target_slots = vec![Some("a".to_string())];
+        }
+        for sl in target_slots {
+            dispatch(
+                &mut fb,
+                sub,
+                rest,
+                &sl,
+                &serial,
+                start_total,
+                DispatchOpts {
+                    product: &product,
+                    cmdline: &cmdline,
+                    base: &base,
+                    sparse_limit: &sparse_limit,
+                    disable_verity,
+                    disable_verification,
+                    wipe,
+                    skip_reboot,
+                    force,
+                    skip_secondary,
+                    fs_options: &fs_options,
+                    unbuffered,
+                    dtb: &dtb_path,
+                    page_size: &page_size,
+                    header_version: &header_version,
+                    os_version: &os_version,
+                    os_patch_level: &os_patch_level,
+                    kernel_offset: &kernel_offset,
+                    ramdisk_offset: &ramdisk_offset,
+                    tags_offset: &tags_offset,
+                    dtb_offset: &dtb_offset,
+                    format_inline: &format_inline,
+                },
+            )?;
+        }
+        return Ok(0);
+    }
     dispatch(
         &mut fb,
         sub,
@@ -336,6 +497,20 @@ fn run() -> Result<i32> {
             disable_verification,
             wipe,
             skip_reboot,
+            force,
+            skip_secondary,
+            fs_options: &fs_options,
+            unbuffered,
+            dtb: &dtb_path,
+            page_size: &page_size,
+            header_version: &header_version,
+            os_version: &os_version,
+            os_patch_level: &os_patch_level,
+            kernel_offset: &kernel_offset,
+            ramdisk_offset: &ramdisk_offset,
+            tags_offset: &tags_offset,
+            dtb_offset: &dtb_offset,
+            format_inline: &format_inline,
         },
     )?;
     Ok(0)
@@ -351,6 +526,20 @@ struct DispatchOpts<'a> {
     disable_verification: bool,
     wipe: bool,
     skip_reboot: bool,
+    force: bool,
+    skip_secondary: bool,
+    fs_options: &'a Option<String>,
+    unbuffered: bool,
+    dtb: &'a Option<String>,
+    page_size: &'a Option<String>,
+    header_version: &'a Option<String>,
+    os_version: &'a Option<String>,
+    os_patch_level: &'a Option<String>,
+    kernel_offset: &'a Option<String>,
+    ramdisk_offset: &'a Option<String>,
+    tags_offset: &'a Option<String>,
+    dtb_offset: &'a Option<String>,
+    format_inline: &'a Option<String>,
 }
 
 /// 全局选项缺少参数时直接报错退出（无返回值）。
@@ -395,6 +584,9 @@ fn is_command_word(w: &str) -> bool {
             | "wait-for-recovery"
             | "wait-for-disconnect"
             | "flashall"
+            | "flash:raw"
+            | "update"
+            | "wipe-super"
             | "update-super"
             | "gsi"
             | "snapshot-update"
@@ -475,6 +667,45 @@ fn dispatch(
             }
             flash_partition(fb, &target, &image_path, start_total)?;
         }
+        // flash:raw PARTITION KERNEL [RAMDISK [SECOND]]
+        // 主机侧按官方 mkbootimg 语义打包 boot 镜像后刷写（支持 --dtb/--cmdline/
+        // --base/--page-size/--header-version/--os-version/--os-patch-level/各 offset）。
+        "flash:raw" => {
+            let partition = rest.first().ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    i18n::tr("missing_arg", &["flash:raw", i18n::t("n_partition")])
+                )
+            })?;
+            let kernel = rest.get(1).ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    i18n::tr("missing_arg", &["flash:raw", i18n::t("n_kernel")])
+                )
+            })?;
+            let target = resolve_partition(fb, partition, slot);
+            let kdata = fs::read(kernel)
+                .map_err(|e| anyhow!("{}", i18n::tr("read_kernel_failed", &[&e.to_string()])))?;
+            let rdata = rest
+                .get(2)
+                .map(|p| {
+                    fs::read(p).map_err(|e| {
+                        anyhow!("{}", i18n::tr("read_ramdisk_failed", &[&e.to_string()]))
+                    })
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let sdata = rest
+                .get(3)
+                .map(|p| {
+                    fs::read(p)
+                        .map_err(|e| anyhow!("{}", i18n::tr("read_file_failed", &[&e.to_string()])))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let img = build_boot_image(&opts, &kdata, &rdata, &sdata)?;
+            flash_data(fb, &target, &img, start_total)?;
+        }
         "format" => {
             let partition = rest.first().ok_or_else(|| {
                 anyhow!(
@@ -483,9 +714,30 @@ fn dispatch(
                 )
             })?;
             let target = resolve_partition(fb, partition, slot);
-            let fs_type = rest.get(1).map(|s| s.as_str());
+            // 官方内联语法 format[:FS_TYPE[:SIZE]] 优先；否则取位置参数 fs_type。
+            let (inline_fs, inline_size) = match opts.format_inline.as_deref() {
+                Some(v) => {
+                    let mut it = v.splitn(2, ':');
+                    let fs = it.next().filter(|s| !s.is_empty());
+                    let size = it.next().filter(|s| !s.is_empty());
+                    (fs.map(str::to_string), size.map(str::to_string))
+                }
+                None => (None, None),
+            };
+            let fs_type = inline_fs
+                .as_deref()
+                .or_else(|| rest.get(1).map(|s| s.as_str()));
+            let size_override = match inline_size.as_deref() {
+                Some(v) => Some(parse_size_arg(v)?),
+                None => None,
+            };
+            if let Some(f) = opts.fs_options.as_deref() {
+                // 设备端 format 不接受 fs-options；本工具的主机侧最小镜像构建也不使用
+                // 这些特性，这里按官方语义仅提示，不静默忽略。
+                eprintln!("{}", i18n::tr("fs_options_hint", &[f]));
+            }
             let start = Instant::now();
-            match fb.format_partition(&target, fs_type) {
+            match fb.format_partition(&target, fs_type, size_override) {
                 Ok(()) => {
                     println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
                     println!(
@@ -710,9 +962,9 @@ fn dispatch(
                     i18n::tr("missing_arg", &["boot", i18n::t("n_kernel")])
                 )
             })?;
+            // 官方顺序：KERNEL [RAMDISK [SECOND]]
             let ramdisk = rest.get(1).map(|s| s.as_str());
-            // -c/--cmdline、-b/--base：官方 fastboot 会把它们写进 boot.img 头再下载；
-            // 本工具不重打包镜像头，若用户显式提供则提示（镜像内嵌 cmdline/base 优先）。
+            let second = rest.get(2).map(|s| s.as_str());
             if let Some(c) = &opts.cmdline {
                 eprintln!("{}", i18n::tr("cmdline_hint", &[c]));
             }
@@ -721,18 +973,21 @@ fn dispatch(
             }
             let kdata = fs::read(kernel)
                 .map_err(|e| anyhow!("{}", i18n::tr("read_kernel_failed", &[&e.to_string()])))?;
-            let start = Instant::now();
-            match fb.boot(
-                &kdata,
-                ramdisk
-                    .map(|p| {
-                        fs::read(p).map_err(|e| {
-                            anyhow!("{}", i18n::tr("read_ramdisk_failed", &[&e.to_string()]))
-                        })
+            let rdata = ramdisk
+                .map(|p| {
+                    fs::read(p).map_err(|e| {
+                        anyhow!("{}", i18n::tr("read_ramdisk_failed", &[&e.to_string()]))
                     })
-                    .transpose()?
-                    .as_deref(),
-            ) {
+                })
+                .transpose()?;
+            let sdata = second
+                .map(|p| {
+                    fs::read(p)
+                        .map_err(|e| anyhow!("{}", i18n::tr("read_file_failed", &[&e.to_string()])))
+                })
+                .transpose()?;
+            let start = Instant::now();
+            match fb.boot(&kdata, rdata.as_deref(), sdata.as_deref()) {
                 Ok(()) => {
                     println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
                     println!(
@@ -816,7 +1071,7 @@ fn dispatch(
                 let target = resolve_partition(fb, partition, slot);
                 let start = Instant::now();
                 let p = Progress::spinner(&i18n::tr("erasing", &[&target]));
-                match fb.format_partition(&target, None) {
+                match fb.format_partition(&target, None, None) {
                     Ok(()) => {
                         p.finish();
                         println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
@@ -902,6 +1157,39 @@ fn dispatch(
             }
         }
         // update-super <super.img>：下载 super 镜像并刷写 super 分区（fastbootd 编排用）。
+        // wipe-super [SUPER_EMPTY]：清空 super 动态分区（fastbootd）。
+        // 可选 super_empty.img 先下载到设备 buffer，再发送 wipe-super。
+        "wipe-super" => {
+            if let Some(img) = rest.first() {
+                let data = fs::read(img)
+                    .map_err(|e| anyhow!("{}", i18n::tr("read_super_failed", &[&e.to_string()])))?;
+                fb.download(&data, None)?;
+            }
+            let start = Instant::now();
+            match fb.run_cmd_check("wipe-super") {
+                Ok(()) => {
+                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "Finished. Total time: {:.3}s",
+                        start_total.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("FAILED (remote: '{e}')");
+                    eprintln!("fastboot: error: Command failed");
+                    process::exit(1);
+                }
+            }
+        }
+        // update ZIP：从 update.zip 刷整包。
+        // - 传统整包：按 zip 内 *.img 文件名映射分区逐个刷写；
+        // - A/B 整包：zip 内为 payload.bin，逐分区全量提取后刷写。
+        "update" => {
+            let zip_path = rest.first().ok_or_else(|| {
+                anyhow!("{}", i18n::tr("missing_arg", &["update", i18n::t("n_zip")]))
+            })?;
+            do_update(fb, zip_path, start_total, &opts, slot)?;
+        }
         "update-super" => {
             let image = rest.first().ok_or_else(|| {
                 anyhow!(
@@ -934,6 +1222,20 @@ fn dispatch(
         "gsi" => {
             let start = Instant::now();
             match rest.first().map(|s| s.as_str()) {
+                Some("disable") => match fb.run_cmd_check("gsi:disable") {
+                    Ok(()) => {
+                        println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                        println!(
+                            "Finished. Total time: {:.3}s",
+                            start_total.elapsed().as_secs_f64()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("FAILED (remote: '{e}')");
+                        eprintln!("fastboot: error: Command failed");
+                        process::exit(1);
+                    }
+                },
                 Some("wipe") => match fb.gsi_wipe() {
                     Ok(()) => {
                         println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
@@ -1243,8 +1545,18 @@ fn flash_partition(
     start_total: Instant,
 ) -> Result<()> {
     let data = fs::read(image)?;
+    flash_data(fb, partition, &data, start_total)
+}
+
+/// 把已在内存中的镜像刷到分区（`flash:raw` / `update` 复用）。
+fn flash_data(
+    fb: &mut FastbootClient,
+    partition: &str,
+    data: &[u8],
+    start_total: Instant,
+) -> Result<()> {
     // 总字节数：sparse 镜像用展开后的原始大小，原始镜像用文件长度；进度条据此显示百分比/速度。
-    let total = compute_flash_total(&data);
+    let total = compute_flash_total(data);
     let p = Progress::new(&i18n::tr("flashing_progress", &[partition]), total);
     let start_cmd = Instant::now();
     // 超大 sparse 分片时输出官方风格 "Sending sparse N/M (KB)" / "Writing '<part>'"
@@ -1259,7 +1571,7 @@ fn flash_partition(
             println!("Writing '{partition}' OKAY [{:7.3}s]", data as f64 / 1000.0);
         }
     };
-    match fb.flash(partition, &data, Some(p.counter()), Some(&mut piece_cb)) {
+    match fb.flash(partition, data, Some(p.counter()), Some(&mut piece_cb)) {
         Ok(()) => {
             p.finish();
             println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
@@ -1542,7 +1854,7 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
 
     // 1) format userdata（生成最小 ext4 镜像并刷写）；失败仅标记，不终止，继续后续擦除。
     let start = Instant::now();
-    match fb.format_partition("userdata", None) {
+    match fb.format_partition("userdata", None, None) {
         Ok(()) => {
             println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
             println!(
@@ -1765,6 +2077,12 @@ fn connect_fastboot(serial: &Option<String>) -> Result<FastbootClient> {
 
 /// 单次连接尝试：枚举 -> 按序列号筛选 -> 打开接口。
 fn try_connect_once(serial: &Option<String>) -> Result<FastbootClient> {
+    // 网络设备（官方 `-s tcp:HOST[:PORT]` / `udp:`）不走 USB 枚举。
+    if let Some(spec) = serial.as_deref()
+        && (spec.starts_with("tcp:") || spec.starts_with("udp:"))
+    {
+        return FastbootClient::connect_tcp(spec);
+    }
     let devices = FastbootClient::enumerate()?;
 
     let info = if let Some(serial) = serial {
@@ -1785,4 +2103,313 @@ fn try_connect_once(serial: &Option<String>) -> Result<FastbootClient> {
     };
 
     FastbootClient::connect(&info)
+}
+
+// ==================== 官方选项/命令辅助 ====================
+
+/// 解析大小：十进制或 0x 十六进制，支持 K/M/G 后缀（官方 -S/--page-size/--dtb-offset 语义）。
+fn parse_size_arg(s: &str) -> Result<u64> {
+    let t = s.trim();
+    let (num, mul): (&str, u64) = match t.chars().last() {
+        Some('k') | Some('K') => (&t[..t.len() - 1], 1024),
+        Some('m') | Some('M') => (&t[..t.len() - 1], 1024 * 1024),
+        Some('g') | Some('G') => (&t[..t.len() - 1], 1024 * 1024 * 1024),
+        _ => (t, 1),
+    };
+    let v = if let Some(h) = num.strip_prefix("0x").or_else(|| num.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16)
+    } else {
+        num.parse::<u64>()
+    };
+    v.map(|v| v.saturating_mul(mul))
+        .map_err(|_| anyhow!("{}", i18n::tr("size_not_number", &[s])))
+}
+
+/// 解析 `--os-version A[.B[.C]]` 为 boot header 的 os_version 字段（a<<14 | b<<7 | c）。
+fn parse_os_version_field(v: Option<&str>) -> Result<u32> {
+    let Some(v) = v else { return Ok(0) };
+    let mut parts = v.split('.');
+    let a: u32 = parts
+        .next()
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| anyhow!("非法 --os-version: {v}"))?;
+    let b: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let c: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    Ok(((a & 0x7f) << 14) | ((b & 0x7f) << 7) | (c & 0x7f))
+}
+
+/// 解析 `--os-patch-level YYYY-MM-DD` 为 ((year-2000)<<4)|month。
+fn parse_os_patch_level(v: Option<&str>) -> Result<u32> {
+    let Some(v) = v else { return Ok(0) };
+    let mut parts = v.split('-');
+    let y: u32 = parts
+        .next()
+        .unwrap_or("2000")
+        .parse()
+        .map_err(|_| anyhow!("非法 --os-patch-level: {v}"))?;
+    let m: u32 = parts.next().unwrap_or("1").parse().unwrap_or(1);
+    Ok((((y.saturating_sub(2000)) & 0x7f) << 4) | (m & 0xf))
+}
+
+/// 按官方 mkbootimg 语义构建 boot 镜像（供 `flash:raw`）。
+fn build_boot_image(
+    opts: &DispatchOpts<'_>,
+    kernel: &[u8],
+    ramdisk: &[u8],
+    second: &[u8],
+) -> Result<Vec<u8>> {
+    use crate::fstoolkit::image::bootimg::{self, BootHeader, Part, Version};
+
+    let version = match opts.header_version.as_deref() {
+        Some(v) => {
+            let n = parse_size_arg(v)?;
+            Version::from_u32(n as u32)
+                .map_err(|e| anyhow!("不支持的 --header-version: {v} ({e})"))?
+        }
+        None => Version::V0,
+    };
+    let page_size = match opts.page_size.as_deref() {
+        Some(v) => parse_size_arg(v)? as u32,
+        None => 2048,
+    };
+    let base = match opts.base.as_deref() {
+        Some(v) => parse_size_arg(v)?,
+        None => 0x1000_0000,
+    };
+    let off = |v: &Option<String>, d: u64| -> Result<u64> {
+        match v.as_deref() {
+            Some(s) => parse_size_arg(s),
+            None => Ok(d),
+        }
+    };
+    let kernel_offset = off(opts.kernel_offset, 0x0000_8000)?;
+    let ramdisk_offset = off(opts.ramdisk_offset, 0x0100_0000)?;
+    let tags_offset = off(opts.tags_offset, 0x0000_0100)?;
+    let dtb_offset = off(opts.dtb_offset, 0x0110_0000)?;
+    // AOSP mkbootimg 的 second 默认偏移为 0x00f00000（无独立命令行选项）。
+    const SECOND_OFFSET: u64 = 0x00f0_0000;
+
+    let dtb = match opts.dtb.as_deref() {
+        Some(p) => fs::read(p)
+            .map_err(|e| anyhow!("{}", i18n::tr("read_file_failed", &[&e.to_string()])))?,
+        None => Vec::new(),
+    };
+
+    let os_version = parse_os_version_field(opts.os_version.as_deref())?;
+    let os_patch = parse_os_patch_level(opts.os_patch_level.as_deref())?;
+
+    let hdr = BootHeader {
+        version,
+        page_size,
+        header_size: version.default_header_size(),
+        kernel: Part::default(),
+        ramdisk: Part::default(),
+        second: Part::default(),
+        dtb: Part::default(),
+        dtbo: Part::default(),
+        signature: Part::default(),
+        name: String::new(),
+        cmdline: opts.cmdline.clone().unwrap_or_default(),
+        extra_cmdline: String::new(),
+        os_version: (os_version << 11) | os_patch,
+        kernel_addr: (base + kernel_offset) as u32,
+        ramdisk_addr: (base + ramdisk_offset) as u32,
+        second_addr: (base + SECOND_OFFSET) as u32,
+        tags_addr: (base + tags_offset) as u32,
+        dtb_addr: base + dtb_offset,
+        recovery_dtbo_offset: 0,
+        id: [0; 8],
+        reserved: [0; 4],
+    };
+    bootimg::build_image(&hdr, kernel, ramdisk, second, &[], &dtb, &[])
+        .map_err(|e| anyhow!("构建 boot 镜像失败: {e}"))
+}
+
+/// `update ZIP`：从整包 zip 刷写。
+fn do_update(
+    fb: &mut FastbootClient,
+    zip_path: &str,
+    start_total: Instant,
+    opts: &DispatchOpts<'_>,
+    slot: &Option<String>,
+) -> Result<()> {
+    use crate::fstoolkit::archive::zip::ZipArchive;
+    use crate::fstoolkit::io::MemImage;
+
+    let raw = fs::read(zip_path)
+        .map_err(|e| anyhow!("{}", i18n::tr("read_file_failed", &[&e.to_string()])))?;
+    let mut mem = MemImage::new(&raw);
+    let zip = ZipArchive::open(&mut mem).map_err(|e| anyhow!("解析 update.zip 失败: {e}"))?;
+
+    // android-info.txt：打印 product/version，便于用户确认包与设备匹配（不强制阻断）。
+    if zip.find("android-info.txt").is_some()
+        && let Ok(info) = zip.read(&mut mem, "android-info.txt", true)
+    {
+        {
+            let text = String::from_utf8_lossy(&info);
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some((k, v)) = line.split_once('=') {
+                    let k = k.trim();
+                    if k == "product" || k == "version" || k == "board" {
+                        eprintln!("{k}: {}", v.trim());
+                    }
+                }
+            }
+        }
+    }
+
+    // A/B 整包：payload.bin → 逐分区全量提取后刷写。
+    if zip.find("payload.bin").is_some() {
+        let pb = zip
+            .read(&mut mem, "payload.bin", true)
+            .map_err(|e| anyhow!("读取 payload.bin 失败: {e}"))?;
+        let mut pmem = MemImage::new(&pb);
+        let payload = crate::fstoolkit::image::payload::Payload::parse(&mut pmem)
+            .map_err(|e| anyhow!("解析 payload 失败: {e}"))?;
+        let names: Vec<String> = payload
+            .manifest
+            .partitions
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        for name in names {
+            let data = payload
+                .extract(&mut pmem, &name)
+                .map_err(|e| anyhow!("提取分区 {name} 失败: {e}"))?;
+            eprintln!(
+                "{}",
+                i18n::tr(
+                    "update_payload_flash",
+                    &[name.as_str(), &data.len().to_string()]
+                )
+            );
+            let target = resolve_partition(fb, &name, slot);
+            flash_data(fb, &target, &data, start_total)?;
+        }
+        if !opts.skip_reboot {
+            let _ = fb.send_only("reboot");
+        }
+        return Ok(());
+    }
+
+    // 传统整包：按 *.img 文件名映射分区。
+    let mut flashed = 0usize;
+    let names: Vec<String> = zip.names().into_iter().map(str::to_string).collect();
+    for name in names {
+        let Some(stem) = name.strip_suffix(".img") else {
+            continue;
+        };
+        if stem.is_empty() || stem.contains('/') {
+            continue;
+        }
+        let data = zip
+            .read(&mut mem, &name, true)
+            .map_err(|e| anyhow!("读取 {name} 失败: {e}"))?;
+        let target = resolve_partition(fb, stem, slot);
+        flash_data(fb, &target, &data, start_total)?;
+        flashed += 1;
+    }
+    if flashed == 0 {
+        bail!("update.zip 内未找到可刷写的 *.img 或 payload.bin");
+    }
+    if !opts.skip_reboot {
+        let _ = fb.send_only("reboot");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts<'a>(
+        base: &'a Option<String>,
+        cmdline: &'a Option<String>,
+        page_size: &'a Option<String>,
+        header_version: &'a Option<String>,
+        dtb: &'a Option<String>,
+    ) -> DispatchOpts<'a> {
+        DispatchOpts {
+            product: &None,
+            cmdline,
+            base,
+            sparse_limit: &None,
+            disable_verity: false,
+            disable_verification: false,
+            wipe: false,
+            skip_reboot: false,
+            force: false,
+            skip_secondary: false,
+            fs_options: &None,
+            unbuffered: false,
+            dtb,
+            page_size,
+            header_version,
+            os_version: &None,
+            os_patch_level: &None,
+            kernel_offset: &None,
+            ramdisk_offset: &None,
+            tags_offset: &None,
+            dtb_offset: &None,
+            format_inline: &None,
+        }
+    }
+
+    #[test]
+    fn parse_size_supports_suffix_and_hex() {
+        assert_eq!(parse_size_arg("4096").unwrap(), 4096);
+        assert_eq!(parse_size_arg("100M").unwrap(), 100 * 1024 * 1024);
+        assert_eq!(parse_size_arg("8K").unwrap(), 8192);
+        assert_eq!(parse_size_arg("1G").unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(parse_size_arg("0x10000000").unwrap(), 0x1000_0000);
+        assert!(parse_size_arg("abc").is_err());
+    }
+
+    #[test]
+    fn os_version_and_patch_level_encoding() {
+        // (11 << 14) | (2 << 7) | 3
+        assert_eq!(
+            parse_os_version_field(Some("11.2.3")).unwrap(),
+            (11 << 14) | (2 << 7) | 3
+        );
+        assert_eq!(parse_os_version_field(None).unwrap(), 0);
+        // ((2024-2000) << 4) | 6
+        assert_eq!(parse_os_patch_level(Some("2024-06")).unwrap(), 0x186);
+        assert_eq!(parse_os_patch_level(None).unwrap(), 0);
+    }
+
+    #[test]
+    fn build_boot_image_v0_roundtrips() {
+        let kernel = vec![0xAAu8; 4096];
+        let ramdisk = vec![0xBBu8; 2048];
+        let cmd = Some("console=ttyMSM0".to_string());
+        let base = Some("0x10000000".to_string());
+        let o = opts(&base, &cmd, &None, &None, &None);
+        let img = build_boot_image(&o, &kernel, &ramdisk, &[]).unwrap();
+        let h = crate::fstoolkit::image::bootimg::parse_header(&img).unwrap();
+        assert_eq!(h.version, crate::fstoolkit::image::bootimg::Version::V0);
+        assert_eq!(h.page_size, 2048);
+        assert_eq!(h.kernel.size, 4096);
+        assert_eq!(h.ramdisk.size, 2048);
+        assert_eq!(h.cmdline, "console=ttyMSM0");
+        assert_eq!(h.kernel_addr, 0x1000_8000);
+        assert_eq!(h.ramdisk_addr, 0x1100_0000);
+    }
+
+    #[test]
+    fn build_boot_image_v4_roundtrips() {
+        let kernel = vec![0x11u8; 1024];
+        let ramdisk = vec![0x22u8; 512];
+        let hv = Some("4".to_string());
+        let ps = Some("4096".to_string());
+        let o = opts(&None, &None, &ps, &hv, &None);
+        let img = build_boot_image(&o, &kernel, &ramdisk, &[]).unwrap();
+        let h = crate::fstoolkit::image::bootimg::parse_header(&img).unwrap();
+        assert_eq!(h.version, crate::fstoolkit::image::bootimg::Version::V4);
+        assert_eq!(h.page_size, 4096);
+        assert_eq!(h.kernel.size, 1024);
+        assert_eq!(h.ramdisk.size, 512);
+    }
 }

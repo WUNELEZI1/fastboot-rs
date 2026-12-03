@@ -738,6 +738,62 @@ static MSGS: &[(&str, [&str; LANG_COUNT])] = &[
             "جارٍ مسح بيانات المستخدم (format + erase metadata/md_udc/cache)...",
         ],
     ),
+    (
+        "n_option",
+        ["option", "选项", "option", "параметр", "opción", "خيار"],
+    ),
+    (
+        "n_version",
+        ["version", "版本", "version", "версия", "versión", "إصدار"],
+    ),
+    (
+        "n_date",
+        [
+            "date (YYYY-MM-DD)",
+            "日期（YYYY-MM-DD）",
+            "date (AAAA-MM-JJ)",
+            "дата (ГГГГ-ММ-ДД)",
+            "fecha (AAAA-MM-DD)",
+            "التاريخ (YYYY-MM-DD)",
+        ],
+    ),
+    (
+        "n_address",
+        ["address", "地址", "adresse", "адрес", "dirección", "عنوان"],
+    ),
+    (
+        "n_zip",
+        [
+            "update.zip path",
+            "update.zip 路径",
+            "chemin update.zip",
+            "путь update.zip",
+            "ruta de update.zip",
+            "مسار update.zip",
+        ],
+    ),
+    (
+        "fs_options_hint",
+        [
+            "note: --fs-options={0} only affects host-side image creation; this build creates a minimal image and does not apply fs features",
+            "提示: --fs-options={0} 仅影响主机侧镜像创建；本工具生成最小镜像，不应用这些文件系统特性",
+            "remarque : --fs-options={0} n'affecte que la création d'image côté hôte ; cette version crée une image minimale sans appliquer ces options",
+            "примечание: --fs-options={0} влияет только на создание образа на хосте; эта сборка создаёт минимальный образ без этих возможностей",
+            "nota: --fs-options={0} solo afecta la creación de imagen en el host; esta versión crea una imagen mínima sin aplicar esas opciones",
+            "ملاحظة: --fs-options={0} يؤثر فقط على إنشاء الصورة على المضيف؛ هذا الإصدار ينشئ صورة دنيا دون تطبيق هذه الخيارات",
+        ],
+    ),
+    (
+        "update_payload_flash",
+        [
+            "Flashing {0} from payload ({1} bytes)...",
+            "正在从 payload 刷写 {0}（{1} 字节）...",
+            "Flash de {0} depuis le payload ({1} octets)...",
+            "Прошивка {0} из payload ({1} байт)...",
+            "Flasheando {0} desde payload ({1} bytes)...",
+            "جارٍ وميض {0} من payload ({1} بايت)...",
+        ],
+    ),
 ];
 
 /// 取消息模板（键缺失时返回空串，调用方应避免依赖缺失键）。
@@ -783,9 +839,13 @@ Commands:
   flash <partition> [<image>]           Flash a partition (sparse images supported; if the
                                         image is omitted, <partition>.img is read from the
                                         image directory)
+  flash:raw <partition> <kernel> [<ramdisk> [<second>]]
+                                        Build a boot image (mkbootimg semantics) and flash it
+  update <update.zip>                   Flash all partitions from an update.zip package
+  wipe-super [<super_empty.img>]        Wipe the super partition (fastbootd)
   erase <partition>                     Erase a partition
-  format <partition> [<fs-type>]        Format a partition (minimal ext4/f2fs image)
-  boot <kernel> [<ramdisk>]             Download kernel to the device buffer and boot it
+  format[:<fs-type>[:<size>]] <partition>        Format a partition (minimal ext4/f2fs image)
+  boot <kernel> [<ramdisk> [<second>]]             Download kernel to the device buffer and boot it
                                         (does not flash)
   stage <file>                          Download a file into the device buffer
   append <file>                         Alias of stage
@@ -837,6 +897,19 @@ Options:
       --disable-verity      Disable verity when flashing vbmeta (AVB flags bit0)
       --disable-verification  Disable verification when flashing vbmeta (AVB flags bit1)
       --skip-reboot         Do not reboot after flashall
+      --force               Accept unsafe operations (compatibility; no-op here)
+      --skip-secondary      Do not flash secondary slots in flashall/update
+      --fs-options=<OPTS>   Filesystem features for host-side image creation
+      --dtb <DTB>           DTB for boot image header v2 (flash:raw)
+      --page-size <BYTES>   Boot image page size (default 2048)
+      --header-version <V>  Boot image header version (0/1/2/3/4)
+      --os-version <A[.B[.C]]>  Boot image OS version
+      --os-patch-level <YYYY-MM-DD>  Boot image security patch level
+      --kernel-offset <ADDR>   Kernel load offset (default 0x00008000)
+      --ramdisk-offset <ADDR>  Ramdisk load offset (default 0x01000000)
+      --tags-offset <ADDR>     Tags load offset (default 0x00000100)
+      --dtb-offset <ADDR>      DTB load offset (default 0x01100000)
+      --unbuffered          Do not buffer output
       --language <LANG>     Output language: en-US (default), zh-CN, fr-FR, ru-RU, es-ES, ar-SA
   -v, --debug             Verbose/debug output (stderr only; protocol output unaffected)
   -w, --wipe              Wipe user data: format userdata + erase metadata +
@@ -855,9 +928,13 @@ Commands:
   getvar <name>                         获取设备变量（getvar all 列出全部）
   flash <partition> [<image>]           刷写分区（支持 sparse 镜像；省略镜像时从
                                         镜像目录读取 <partition>.img）
+  flash:raw <partition> <kernel> [<ramdisk> [<second>]]
+                                        按 mkbootimg 语义打包 boot 镜像并刷写
+  update <update.zip>                   从 update.zip 整包刷写所有分区
+  wipe-super [<super_empty.img>]        清空 super 动态分区（fastbootd）
   erase <partition>                     擦除分区
-  format <partition> [<fs-type>]        格式化分区（生成最小 ext4/f2fs 镜像）
-  boot <kernel> [<ramdisk>]             下载内核到设备 buffer 并启动（不刷写）
+  format[:<fs-type>[:<size>]] <partition>        格式化分区（生成最小 ext4/f2fs 镜像）
+  boot <kernel> [<ramdisk> [<second>]]             下载内核到设备 buffer 并启动（不刷写）
   stage <file>                          把文件下载到设备 buffer（不刷写/不启动）
   append <file>                         stage 的同义命令（下载到设备 buffer）
   get_staged <file>                     将设备 buffer 读回本地文件（stage 反向）
@@ -905,6 +982,19 @@ Options:
       --disable-verity      刷写 vbmeta 时禁用 verity（改写 AVB flags bit0）
       --disable-verification 刷写 vbmeta 时禁用 verification（改写 AVB flags bit1）
       --skip-reboot         flashall 结束后不自动 reboot
+      --force               Accept unsafe operations (compatibility; no-op here)
+      --skip-secondary      Do not flash secondary slots in flashall/update
+      --fs-options=<OPTS>   Filesystem features for host-side image creation
+      --dtb <DTB>           DTB for boot image header v2 (flash:raw)
+      --page-size <BYTES>   Boot image page size (default 2048)
+      --header-version <V>  Boot image header version (0/1/2/3/4)
+      --os-version <A[.B[.C]]>  Boot image OS version
+      --os-patch-level <YYYY-MM-DD>  Boot image security patch level
+      --kernel-offset <ADDR>   Kernel load offset (default 0x00008000)
+      --ramdisk-offset <ADDR>  Ramdisk load offset (default 0x01000000)
+      --tags-offset <ADDR>     Tags load offset (default 0x00000100)
+      --dtb-offset <ADDR>      DTB load offset (default 0x01100000)
+      --unbuffered          Do not buffer output
       --language <LANG>     输出语言：en-US（默认）、zh-CN、fr-FR、ru-RU、es-ES、ar-SA
   -v, --debug             详细/调试输出（仅 stderr，不影响协议输出）
   -w, --wipe              擦除用户数据：format userdata + erase metadata +
@@ -924,9 +1014,13 @@ Commandes :
   flash <partition> [<image>]           Flashe une partition (images sparse prises en charge ;
                                         si l'image est omise, <partition>.img est lu depuis
                                         le répertoire d'images)
+  flash:raw <partition> <kernel> [<ramdisk> [<second>]]
+                                        Construit une image boot (mkbootimg) et la flashe
+  update <update.zip>                   Flashe toutes les partitions d'un update.zip
+  wipe-super [<super_empty.img>]        Efface la partition super (fastbootd)
   erase <partition>                     Efface une partition
-  format <partition> [<fs-type>]        Formate une partition (image ext4/f2fs minimale)
-  boot <kernel> [<ramdisk>]             Télécharge le noyau dans le tampon et démarre
+  format[:<fs-type>[:<size>]] <partition>        Formate une partition (image ext4/f2fs minimale)
+  boot <kernel> [<ramdisk> [<second>]]             Télécharge le noyau dans le tampon et démarre
                                         (sans flashage)
   stage <file>                          Télécharge un fichier dans le tampon de l'appareil
   append <file>                         Alias de stage
@@ -978,6 +1072,19 @@ Options :
       --disable-verity      Désactive verity lors du flashage de vbmeta (bit0 des flags AVB)
       --disable-verification  Désactive verification lors du flashage de vbmeta (bit1 AVB)
       --skip-reboot         Ne pas redémarrer après flashall
+      --force               Accept unsafe operations (compatibility; no-op here)
+      --skip-secondary      Do not flash secondary slots in flashall/update
+      --fs-options=<OPTS>   Filesystem features for host-side image creation
+      --dtb <DTB>           DTB for boot image header v2 (flash:raw)
+      --page-size <BYTES>   Boot image page size (default 2048)
+      --header-version <V>  Boot image header version (0/1/2/3/4)
+      --os-version <A[.B[.C]]>  Boot image OS version
+      --os-patch-level <YYYY-MM-DD>  Boot image security patch level
+      --kernel-offset <ADDR>   Kernel load offset (default 0x00008000)
+      --ramdisk-offset <ADDR>  Ramdisk load offset (default 0x01000000)
+      --tags-offset <ADDR>     Tags load offset (default 0x00000100)
+      --dtb-offset <ADDR>      DTB load offset (default 0x01100000)
+      --unbuffered          Do not buffer output
       --language <LANG>     Langue de sortie : en-US (défaut), zh-CN, fr-FR, ru-RU, es-ES, ar-SA
   -v, --debug             Sortie détaillée/débogage (stderr uniquement)
   -w, --wipe              Efface les données utilisateur : format userdata + erase metadata +
@@ -996,9 +1103,13 @@ const HELP_RU: &str = r#"fastboot-rs 0.1.0
   getvar <name>                         Чтение переменной устройства ('all' — все)
   flash <partition> [<image>]           Прошить раздел (поддержка sparse; если образ не
                                         указан, читается <partition>.img из каталога образов)
+  flash:raw <partition> <kernel> [<ramdisk> [<second>]]
+                                        Собрать boot-образ (mkbootimg) и прошить его
+  update <update.zip>                   Прошить все разделы из update.zip
+  wipe-super [<super_empty.img>]        Очистить раздел super (fastbootd)
   erase <partition>                     Стереть раздел
-  format <partition> [<fs-type>]        Форматировать раздел (минимальный образ ext4/f2fs)
-  boot <kernel> [<ramdisk>]             Загрузить ядро в буфер устройства и запустить
+  format[:<fs-type>[:<size>]] <partition>        Форматировать раздел (минимальный образ ext4/f2fs)
+  boot <kernel> [<ramdisk> [<second>]]             Загрузить ядро в буфер устройства и запустить
                                         (без прошивки)
   stage <file>                          Загрузить файл в буфер устройства
   append <file>                         Синоним stage
@@ -1050,6 +1161,19 @@ const HELP_RU: &str = r#"fastboot-rs 0.1.0
       --disable-verity      Отключить verity при прошивке vbmeta (бит0 флагов AVB)
       --disable-verification  Отключить verification при прошивке vbmeta (бит1 AVB)
       --skip-reboot         Не перезагружать после flashall
+      --force               Accept unsafe operations (compatibility; no-op here)
+      --skip-secondary      Do not flash secondary slots in flashall/update
+      --fs-options=<OPTS>   Filesystem features for host-side image creation
+      --dtb <DTB>           DTB for boot image header v2 (flash:raw)
+      --page-size <BYTES>   Boot image page size (default 2048)
+      --header-version <V>  Boot image header version (0/1/2/3/4)
+      --os-version <A[.B[.C]]>  Boot image OS version
+      --os-patch-level <YYYY-MM-DD>  Boot image security patch level
+      --kernel-offset <ADDR>   Kernel load offset (default 0x00008000)
+      --ramdisk-offset <ADDR>  Ramdisk load offset (default 0x01000000)
+      --tags-offset <ADDR>     Tags load offset (default 0x00000100)
+      --dtb-offset <ADDR>      DTB load offset (default 0x01100000)
+      --unbuffered          Do not buffer output
       --language <LANG>     Язык вывода: en-US (по умолчанию), zh-CN, fr-FR, ru-RU, es-ES, ar-SA
   -v, --debug             Подробный/отладочный вывод (только stderr)
   -w, --wipe              Стереть данные пользователя: format userdata + erase metadata +
@@ -1068,9 +1192,13 @@ Comandos:
   getvar <name>                         Lee una variable del dispositivo ('all' las lista todas)
   flash <partition> [<image>]           Flashea una partición (admite sparse; si se omite la
                                         imagen, se lee <partition>.img del directorio de imágenes)
+  flash:raw <partition> <kernel> [<ramdisk> [<second>]]
+                                        Construye una imagen boot (mkbootimg) y la flashea
+  update <update.zip>                   Flashea todas las particiones de un update.zip
+  wipe-super [<super_empty.img>]        Borra la partición super (fastbootd)
   erase <partition>                     Borra una partición
-  format <partition> [<fs-type>]        Formatea una partición (imagen ext4/f2fs mínima)
-  boot <kernel> [<ramdisk>]             Descarga el kernel al buffer del dispositivo y arranca
+  format[:<fs-type>[:<size>]] <partition>        Formatea una partición (imagen ext4/f2fs mínima)
+  boot <kernel> [<ramdisk> [<second>]]             Descarga el kernel al buffer del dispositivo y arranca
                                         (sin flashear)
   stage <file>                          Descarga un archivo al buffer del dispositivo
   append <file>                         Alias de stage
@@ -1122,6 +1250,19 @@ Opciones:
       --disable-verity      Desactiva verity al flashear vbmeta (bit0 de flags AVB)
       --disable-verification  Desactiva verification al flashear vbmeta (bit1 AVB)
       --skip-reboot         No reiniciar tras flashall
+      --force               Accept unsafe operations (compatibility; no-op here)
+      --skip-secondary      Do not flash secondary slots in flashall/update
+      --fs-options=<OPTS>   Filesystem features for host-side image creation
+      --dtb <DTB>           DTB for boot image header v2 (flash:raw)
+      --page-size <BYTES>   Boot image page size (default 2048)
+      --header-version <V>  Boot image header version (0/1/2/3/4)
+      --os-version <A[.B[.C]]>  Boot image OS version
+      --os-patch-level <YYYY-MM-DD>  Boot image security patch level
+      --kernel-offset <ADDR>   Kernel load offset (default 0x00008000)
+      --ramdisk-offset <ADDR>  Ramdisk load offset (default 0x01000000)
+      --tags-offset <ADDR>     Tags load offset (default 0x00000100)
+      --dtb-offset <ADDR>      DTB load offset (default 0x01100000)
+      --unbuffered          Do not buffer output
       --language <LANG>     Idioma de salida: en-US (por defecto), zh-CN, fr-FR, ru-RU, es-ES, ar-SA
   -v, --debug             Salida detallada/depuración (solo stderr)
   -w, --wipe              Borra datos de usuario: format userdata + erase metadata +
@@ -1140,9 +1281,13 @@ const HELP_AR: &str = r#"fastboot-rs 0.1.0
   getvar <name>                         قراءة متغير من الجهاز ('all' لعرض الكل)
   flash <partition> [<image>]           تفليش قسم (يدعم صور sparse؛ عند حذف الصورة تُقرأ
                                         <partition>.img من دليل الصور)
+  flash:raw <partition> <kernel> [<ramdisk> [<second>]]
+                                        بناء صورة boot (بأسلوب mkbootimg) ووميضها
+  update <update.zip>                   وميض جميع الأقسام من حزمة update.zip
+  wipe-super [<super_empty.img>]        مسح قسم super (fastbootd)
   erase <partition>                     مسح قسم
-  format <partition> [<fs-type>]        تهيئة قسم (صورة ext4/f2fs دنيا)
-  boot <kernel> [<ramdisk>]             تنزيل النواة إلى مخزن الجهاز والإقلاع (بدون تفليش)
+  format[:<fs-type>[:<size>]] <partition>        تهيئة قسم (صورة ext4/f2fs دنيا)
+  boot <kernel> [<ramdisk> [<second>]]             تنزيل النواة إلى مخزن الجهاز والإقلاع (بدون تفليش)
   stage <file>                          تنزيل ملف إلى مخزن الجهاز
   append <file>                         مرادف للأمر stage
   get_staged <file>                     قراءة مخزن الجهاز إلى ملف محلي
@@ -1190,6 +1335,19 @@ const HELP_AR: &str = r#"fastboot-rs 0.1.0
       --disable-verity      تعطيل verity عند تفليش vbmeta (البت 0 من أعلام AVB)
       --disable-verification  تعطيل verification عند تفليش vbmeta (البت 1 من أعلام AVB)
       --skip-reboot         عدم إعادة التشغيل بعد flashall
+      --force               Accept unsafe operations (compatibility; no-op here)
+      --skip-secondary      Do not flash secondary slots in flashall/update
+      --fs-options=<OPTS>   Filesystem features for host-side image creation
+      --dtb <DTB>           DTB for boot image header v2 (flash:raw)
+      --page-size <BYTES>   Boot image page size (default 2048)
+      --header-version <V>  Boot image header version (0/1/2/3/4)
+      --os-version <A[.B[.C]]>  Boot image OS version
+      --os-patch-level <YYYY-MM-DD>  Boot image security patch level
+      --kernel-offset <ADDR>   Kernel load offset (default 0x00008000)
+      --ramdisk-offset <ADDR>  Ramdisk load offset (default 0x01000000)
+      --tags-offset <ADDR>     Tags load offset (default 0x00000100)
+      --dtb-offset <ADDR>      DTB load offset (default 0x01100000)
+      --unbuffered          Do not buffer output
       --language <LANG>     لغة الإخراج: en-US (افتراضي)، zh-CN، fr-FR، ru-RU، es-ES، ar-SA
   -v, --debug             إخراج مفصّل/تصحيحي (على stderr فقط)
   -w, --wipe              مسح بيانات المستخدم: format userdata + erase metadata +

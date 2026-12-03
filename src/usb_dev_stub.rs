@@ -67,6 +67,10 @@ impl WinUsbFastbootClient {
         Err(unsupported())
     }
 
+    pub fn connect_tcp(_spec: &str) -> Result<Self> {
+        Err(unsupported())
+    }
+
     pub fn command(&mut self, _cmd: &str) -> Result<Vec<ResponseLine>> {
         Err(unsupported())
     }
@@ -115,7 +119,12 @@ impl WinUsbFastbootClient {
         Err(unsupported())
     }
 
-    pub fn boot(&mut self, _kernel: &[u8], _ramdisk: Option<&[u8]>) -> Result<()> {
+    pub fn boot(
+        &mut self,
+        _kernel: &[u8],
+        _ramdisk: Option<&[u8]>,
+        _second: Option<&[u8]>,
+    ) -> Result<()> {
         Err(unsupported())
     }
 
@@ -139,7 +148,12 @@ impl WinUsbFastbootClient {
         Err(unsupported())
     }
 
-    pub fn format_partition(&mut self, _partition: &str, _fs_type: Option<&str>) -> Result<()> {
+    pub fn format_partition(
+        &mut self,
+        _partition: &str,
+        _fs_type: Option<&str>,
+        _size_override: Option<u64>,
+    ) -> Result<()> {
         Err(unsupported())
     }
 }

@@ -39,8 +39,19 @@ fastboot-rs [全局选项] <命令> [参数]
 
 | 选项 | 说明 |
 | --- | --- |
-| `-s, --serial <serial>` | 指定目标设备序列号 |
-| `--slot <slot>` | 指定 A/B 槽位（如 `_a` / `_b`） |
+| `-s, --serial <serial>` | 指定目标设备序列号；`tcp:HOST[:PORT]` 走网络设备 |
+| `--slot <slot>` | A/B 槽位：`_a`/`_b`、`all`（两个槽位各执行一次）、`other`（非当前槽位） |
+| `--force` | 接受官方语义的“可能不安全”操作（本实现无强制拦截，选项被接受） |
+| `--skip-secondary` | flashall/update 不刷次槽位 |
+| `--fs-options=<opt>` | 主机侧镜像创建的文件系统特性（本实现生成最小镜像，不应用） |
+| `--unbuffered` | 不缓冲输出 |
+| `--dtb <dtb>` | `flash:raw` 打包 boot v2 头时使用的 DTB |
+| `--page-size <bytes>` | boot 镜像页大小（默认 2048） |
+| `--header-version <v>` | boot 头版本 0/1/2/3/4 |
+| `--os-version <a[.b[.c]]>` | boot 镜像 OS 版本 |
+| `--os-patch-level <YYYY-MM-DD>` | boot 镜像安全补丁级别 |
+| `--kernel-offset` / `--ramdisk-offset` / `--tags-offset` / `--dtb-offset` | 各段加载偏移（默认 0x8000 / 0x1000000 / 0x100 / 0x1100000） |
+| `-c, --cmdline` / `-b, --base` | boot 镜像 cmdline / 基址（`flash:raw` 生效） |
 | `-v, --debug` | 向 stderr 输出诊断信息（不影响 stdout 的协议输出） |
 | `-w, --wipe` | wipe 后刷入：`format userdata` + `erase metadata` / `md_udc` / `cache` |
 | `-h, --help` | 显示帮助 |
@@ -54,8 +65,9 @@ fastboot-rs [全局选项] <命令> [参数]
 | `getvar <name>` | 读取设备变量（如 `version`、`product`、`max-download-size`） |
 | `flash <part> [img]` | 刷写分区，自动识别 sparse 镜像；省略 `img` 时回退为 `<img_dir>/<part>.img` |
 | `erase <part>` | 擦除分区 |
-| `format <part> [type]` | 格式化分区，`type` 支持 `ext4` / `ext3` / `ext2` / `f2fs` |
-| `boot <kernel> [ramdisk]` | 下载内核（及可选 ramdisk）到设备并启动（不刷写） |
+| `format[:<fs>[:<size>]] <part>` | 格式化分区（官方内联语法）；`fs` 支持 ext4/ext3/ext2/f2fs/raw |
+| `boot <kernel> [ramdisk [second]]` | 按 `boot:<k>:<r>:<s>` 协议下载并启动（不刷写） |
+| `flash:raw <part> <kernel> [ramdisk [second]]` | 主机侧按 mkbootimg 语义打包 boot 镜像后刷写 |
 | `stage <file>` / `append <file>` | 下载数据到设备 buffer |
 | `get_staged <out>` | 从设备 buffer 读回数据保存到文件 |
 | `upload <part> <out>` / `fetch` | 读取分区内容保存到文件 |
@@ -70,7 +82,9 @@ fastboot-rs [全局选项] <命令> [参数]
 | `delete-logical-partition <part>` | 删除动态逻辑分区 |
 | `resize-logical-partition <part> <size>` | 调整逻辑分区大小（`size` 支持 `0x` 十六进制） |
 | `update-super [super.img]` | 下载并刷写 super 镜像（含 `-w` 擦除） |
-| `gsi <wipe\|flash\|img>` | GSI 安装（fastbootd） |
+| `gsi wipe\|disable` | 清空 / 禁用 GSI 安装（fastbootd）；另支持 `gsi flash <img>` |
+| `update <update.zip>` | 整包刷写：传统 `*.img` 逐分区，或 A/B `payload.bin` 全量提取 |
+| `wipe-super [super_empty.img]` | 清空 super 动态分区（fastbootd） |
 | `snapshot-update <merge\|cancel>` | 快照更新合并 / 取消 |
 | `signature <part> <file>` | 写入分区签名 |
 | `wait-for-device` 等 | `wait-for-device/bootloader/fastboot/fastbootd/recovery/disconnect` |
@@ -97,6 +111,27 @@ fastboot-rs [全局选项] <命令> [参数]
 | `image payload-info <file>` | OTA payload.bin 清单概览 |
 | `image payload-list <file>` | 列出 payload 内分区 |
 | `image payload-extract <file> -p <part> -o <out>` | 提取 payload 内分区镜像（支持 OTA zip） |
+
+## 与原版 fastboot 的功能对齐
+
+以 Ubuntu `android-tools-fastboot 34.0.4` 的 `--help` 为基准逐项对齐：
+
+| 官方能力 | 本工具 |
+| --- | --- |
+| `devices [-l]` / `getvar` / `reboot [bootloader]` | ✅ |
+| `flash` / `flashall` / `update ZIP` | ✅（update 支持传统整包与 A/B payload） |
+| `format[:FS[:SIZE]]` | ✅（内联语法 + 最小 ext4/f2fs 镜像） |
+| `flash:raw`（mkbootimg 语义） | ✅（v0–v4 头、page-size、cmdline、base、各段 offset、os-version/patch） |
+| `boot KERNEL [RAMDISK [SECOND]]` | ✅（`boot:<k>:<r>:<s>` 协议） |
+| `erase` / `set_active` / `oem` | ✅ |
+| `flashing lock/unlock/_critical/get_unlock_ability` | ✅ |
+| `create/delete/resize-logical-partition` | ✅ |
+| `wipe-super` / `snapshot-update` / `gsi wipe|disable` | ✅ |
+| `fetch` / `stage` / `get_staged` | ✅ |
+| `-s tcp:HOST[:PORT]` | ✅（网络设备；`udp:` 明确报不支持） |
+| `-w` / `-s` / `-S` / `--slot all|other` / `--set-active` | ✅ |
+| `--disable-verity` / `--disable-verification` / `--skip-reboot` | ✅（vbmeta AVB flags 重写） |
+| `--force` / `--skip-secondary` / `--fs-options` / `--unbuffered` | ✅ 接受（见上表语义说明） |
 
 ## 架构简述
 
@@ -130,6 +165,28 @@ cargo +nightly build --release --target x86_64-pc-windows-msvc
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo +nightly test  --target x86_64-unknown-linux-gnu
+```
+
+### 无 Windows 机器时：mingw 交叉编译 + wine 实测
+
+工具链与 wine 均已固化在 `/workspace`（`$RUSTUP_HOME` / `$CARGO_HOME` / `$WINEPREFIX`）：
+
+```bash
+rustup target add x86_64-pc-windows-gnu --toolchain nightly
+cargo +nightly build --release --target x86_64-pc-windows-gnu
+WINEPREFIX=/workspace/.wine wine target/x86_64-pc-windows-gnu/release/fastboot-rs.exe --help
+
+# 32 位：需要独立的 32 位 prefix
+export WINEPREFIX=/workspace/.wine32 WINEARCH=win32
+wine target/i686-pc-windows-gnu/release/fastboot-rs.exe --help
+```
+
+配合 `tests/manual/fake_fastboot_server.py` 可在无真机的情况下做**协议级端到端验证**
+（getvar / download+flash / boot:k:r:s / flash:raw / update / format 内联 / --slot 等）：
+
+```bash
+python3 tests/manual/fake_fastboot_server.py 5599 0 &
+wine target/x86_64-pc-windows-gnu/release/fastboot-rs.exe -s tcp:127.0.0.1:5599 getvar version
 ```
 
 ## 工具链与依赖固化（国内源 / 离线构建）

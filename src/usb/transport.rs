@@ -66,6 +66,8 @@ enum Transport {
         read_pipe: u8,
         write_pipe: u8,
     },
+    /// Fastboot over TCP（官方 `-s tcp:HOST[:PORT]`）。
+    Tcp(crate::fastboot_tcp::TcpFastboot),
 }
 
 unsafe impl Send for Transport {}
@@ -75,6 +77,8 @@ impl Drop for Transport {
     fn drop(&mut self) {
         unsafe {
             match self {
+                // TcpFastboot 自身 drop 时关闭 socket，无需额外处理。
+                Transport::Tcp(_) => {}
                 Transport::Composite {
                     interface,
                     read_pipe,
@@ -174,6 +178,22 @@ impl FastbootClient {
         out
     }
 
+    /// 连接网络设备（官方 `-s tcp:HOST[:PORT]`）。`udp:` 明确报不支持。
+    pub fn connect_tcp(spec: &str) -> Result<Self> {
+        if spec.starts_with("udp:") {
+            return Err(crate::fastboot_tcp::unsupported_udp(spec));
+        }
+        let (host, port) = crate::fastboot_tcp::parse_tcp_spec(spec)?;
+        let t = crate::fastboot_tcp::TcpFastboot::connect(&host, port)?;
+        Ok(Self {
+            transport: Transport::Tcp(t),
+            max_out: 1 << 20,
+            max_in: 1 << 20,
+            vid: 0,
+            pid: 0,
+        })
+    }
+
     /// 连接到 Fastboot 设备。
     pub fn connect(info: &WinUsbDeviceInfo) -> Result<Self> {
         unsafe { windows_connect::connect_device(info) }
@@ -183,7 +203,7 @@ impl FastbootClient {
 
     fn send_data(&mut self, data: &[u8]) -> Result<()> {
         unsafe {
-            match &self.transport {
+            match &mut self.transport {
                 Transport::Composite { write_pipe, .. } => {
                     let mut written = 0u32;
                     if WriteFile(
@@ -196,6 +216,9 @@ impl FastbootClient {
                     {
                         bail!("写入端点失败: 错误码 {}", GetLastError());
                     }
+                }
+                Transport::Tcp(t) => {
+                    t.send(data)?;
                 }
                 Transport::WinUsb {
                     handle, write_pipe, ..
@@ -237,7 +260,8 @@ impl FastbootClient {
         let mut buf = vec![0u8; self.max_in.max(64).max(1024)];
         let mut transferred = 0u32;
         unsafe {
-            match &self.transport {
+            match &mut self.transport {
+                Transport::Tcp(t) => return t.read_response(),
                 Transport::Composite { read_pipe, .. } => {
                     if ReadFile(
                         *read_pipe,
@@ -338,7 +362,10 @@ impl FastbootClient {
     /// 主动关闭 USB 连接，释放句柄，让设备干净地重新枚举（reboot 后必需）。
     pub fn close(&mut self) {
         unsafe {
-            match &self.transport {
+            match &mut self.transport {
+                Transport::Tcp(t) => {
+                    t.close();
+                }
                 Transport::WinUsb { interface, .. } => {
                     // 离线命令后设备多处于 surprise-removed 过渡态，此时 WinUsb_Free 可能阻塞或
                     // 触发访问冲突；只需关闭底层文件句柄即可释放接口，残留 WinUSB 句柄由进程退出回收。
@@ -563,12 +590,37 @@ impl FastbootClient {
     }
 
     /// 下载内核（及可选 ramdisk）到 buffer 后发送 `boot`，不刷写分区。
-    pub fn boot(&mut self, kernel: &[u8], ramdisk: Option<&[u8]>) -> Result<()> {
-        self.download(kernel, None)?;
-        if let Some(rd) = ramdisk {
-            self.download(rd, None)?;
+    /// 下载 kernel / ramdisk / second 并从 RAM 启动（不刷写）。
+    ///
+    /// 协议（AOSP fastboot）：`boot:<kernel_size>:<ramdisk_size>:<second_size>`
+    /// → 设备回 `DATA<max>` → 主机连续下发三段数据 → `OKAY`。
+    /// 注意：不能拆成多次 `download:` 再发裸 `boot`，那样设备收不到各段长度。
+    pub fn boot(
+        &mut self,
+        kernel: &[u8],
+        ramdisk: Option<&[u8]>,
+        second: Option<&[u8]>,
+    ) -> Result<()> {
+        let rd: &[u8] = ramdisk.unwrap_or(&[]);
+        let sd: &[u8] = second.unwrap_or(&[]);
+        let total = kernel.len() + rd.len() + sd.len();
+        let block = self.safe_block_size();
+        self.max_out = block;
+        let cmd = format!(
+            "boot:{:08x}:{:08x}:{:08x}",
+            kernel.len(),
+            rd.len(),
+            sd.len()
+        );
+        let mut dl = self.start_command_download(&cmd, total as u32, None)?;
+        dl.send_all(kernel)?;
+        if !rd.is_empty() {
+            dl.send_all(rd)?;
         }
-        self.run_cmd_check("boot")
+        if !sd.is_empty() {
+            dl.send_all(sd)?;
+        }
+        dl.finish()
     }
 
     /// 创建动态分区，size 对齐到 `erase-block-size`。
@@ -623,9 +675,21 @@ impl FastbootClient {
     }
 
     /// 格式化分区，自实现 ext4 / f2fs / raw 镜像（见 [`crate::ext4`] 与 `fstoolkit::fs::f2fs`）。
-    pub fn format_partition(&mut self, partition: &str, fs_type: Option<&str>) -> Result<()> {
-        let size_str = self.get_var(&format!("partition-size:{partition}"))?;
-        let size = crate::ext4::parse_u64_hex(&size_str)?;
+    /// 格式化分区。`size_override` 来自 `format:FS:SIZE` 内联语法；为 None 时查询设备
+    /// 的 `partition-size`。
+    pub fn format_partition(
+        &mut self,
+        partition: &str,
+        fs_type: Option<&str>,
+        size_override: Option<u64>,
+    ) -> Result<()> {
+        let size = match size_override {
+            Some(v) => v,
+            None => {
+                let size_str = self.get_var(&format!("partition-size:{partition}"))?;
+                crate::ext4::parse_u64_hex(&size_str)?
+            }
+        };
 
         let fstype = match fs_type {
             Some(t) => t.to_string(),
@@ -833,7 +897,18 @@ impl FastbootClient {
         size: u32,
         progress: Option<Arc<AtomicU64>>,
     ) -> Result<DataDownload<'_>> {
-        self.send_data(format!("download:{size:08x}").as_bytes())?;
+        self.start_command_download(&format!("download:{size:08x}"), size, progress)
+    }
+
+    /// 发送任意「先回 DATA 再收数据」的命令（download / boot / flash:raw 等），
+    /// 随后由 [`DataDownload`] 负责按 max-download-size 分片下发并等待 OKAY。
+    fn start_command_download(
+        &mut self,
+        cmd: &str,
+        size: u32,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<DataDownload<'_>> {
+        self.send_data(cmd.as_bytes())?;
         loop {
             let resp = self.read_raw()?;
             match Self::parse_resp(&resp)? {
