@@ -10,10 +10,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use fs_toolkit::api::{self, FsImage, FsKind};
-use fs_toolkit::image::{bootimg, gpt, payload, sparse, superimg};
-use fs_toolkit::io::{FileImage, MemImage, RandomRead};
-use fs_toolkit::traits::EntryKind;
+use crate::fstoolkit::api::{self, FsImage, FsKind};
+use crate::fstoolkit::image::{bootimg, gpt, payload, sparse, superimg};
+use crate::fstoolkit::io::{FileImage, MemImage, RandomRead};
+use crate::fstoolkit::traits::EntryKind;
 
 use crate::error::{Error, Result};
 

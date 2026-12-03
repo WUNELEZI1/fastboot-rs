@@ -27,11 +27,14 @@ macro_rules! anyhow {
 
 mod error;
 mod ext4;
-mod f2fs;
+mod fstoolkit;
 mod i18n;
 mod imagetool;
 mod progress;
-mod sparse;
+#[cfg(windows)]
+mod usb;
+#[cfg(not(windows))]
+#[path = "usb_dev_stub.rs"]
 mod usb;
 
 use std::fs;
@@ -1279,7 +1282,7 @@ fn flash_partition(
 /// - sparse 镜像 → 各 chunk 展开后的原始字节数之和（Raw 取数据长度，Fill/DontCare 取展开字节数）。
 /// - 原始镜像 → 文件长度。
 fn compute_flash_total(image_data: &[u8]) -> u64 {
-    match crate::sparse::SparseImage::parse(image_data) {
+    match crate::fstoolkit::image::sparse::SparseImage::parse(image_data) {
         Ok(img) => img.expanded_size(),
         Err(_) => image_data.len() as u64,
     }

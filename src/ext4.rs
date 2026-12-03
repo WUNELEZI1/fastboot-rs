@@ -6,7 +6,7 @@
 //!
 //! ## 设计约束（format 大分区，如 userdata 上百 GB）
 //!
-//! 调用方 [`crate::sparse::SparseImage::write_partition_sparse`] 把本结构前缀封装为 sparse 时，
+//! 调用方 [`crate::fstoolkit::image::sparse::SparseImage::write_partition_sparse`] 把本结构前缀封装为 sparse 时，
 //! 传入的 `total_size` 为 `prefix.len()`（**只刷结构块，不覆盖整个分区**）——剩余区域由 format 前的
 //! `erase` 清空为零、处于文件系统之外。因此本生成器产出的文件系统**只声明其自身结构所占的块数**
 //! （约 20 块 ≈ 80KB），而非整个分区大小；这与官方 `make_ext4fs` 把 fs 铺满分区的做法不同，却是
@@ -493,7 +493,7 @@ mod tests {
         // 用 write_partition_sparse 封装（format 实际用法：total_size = prefix.len()）。
         // expanded_size 应等于前缀长度（文件系统自身块数），而非整个分区大小——剩余分区由 erase 清零。
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(
+        crate::fstoolkit::image::sparse::SparseImage::write_partition_sparse(
             &image,
             4096,
             image.len() as u64,
@@ -501,7 +501,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let img = crate::sparse::SparseImage::parse(&sparse).unwrap();
+        let img = crate::fstoolkit::image::sparse::SparseImage::parse(&sparse).unwrap();
         assert_eq!(img.expanded_size(), image.len() as u64);
         img.verify_crc().unwrap(); // CRC 自洽
 
@@ -509,7 +509,7 @@ mod tests {
         let big = create_minimal_ext4(238u64 * 1024 * 1024 * 1024);
         assert_eq!(big.len(), 21 * 4096);
         let mut sparse2 = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(
+        crate::fstoolkit::image::sparse::SparseImage::write_partition_sparse(
             &big,
             4096,
             big.len() as u64,
@@ -517,7 +517,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let img2 = crate::sparse::SparseImage::parse(&sparse2).unwrap();
+        let img2 = crate::fstoolkit::image::sparse::SparseImage::parse(&sparse2).unwrap();
         assert_eq!(img2.expanded_size(), big.len() as u64);
         img2.verify_crc().unwrap();
     }

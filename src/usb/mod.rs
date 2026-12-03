@@ -1,7 +1,6 @@
-//! 跨平台 USB 后端：设备枚举 + Fastboot 传输。
+//! Windows USB 后端：SetupAPI 枚举 + WinUSB / androidusb.sys 传输 + Fastboot 协议。
 //!
-//! - Windows：WinUSB / androidusb.sys（零外部 DLL，真机验证）。
-//! - Linux/macOS：vendored libusb（`libusb_backend`）。协议层对两者通用。
+//! 仅支持 Windows（32/64 位），零外部 DLL：USB 走系统自带驱动。
 
 #![allow(
     non_snake_case,
@@ -14,21 +13,14 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-#[cfg(windows)]
 use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
-#[cfg(windows)]
 use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_HUB;
-#[cfg(windows)]
 use windows_sys::Win32::Foundation::DEVPROPKEY;
-#[cfg(windows)]
 use windows_sys::core::GUID;
 
 #[macro_use]
 mod macros;
-#[cfg(windows)]
 mod enumerate;
-#[cfg(not(windows))]
-pub(crate) mod libusb_backend;
 mod transport;
 
 /// 调试开关（对应命令行 `--debug`）。
@@ -44,7 +36,6 @@ pub fn is_debug() -> bool {
     DEBUG.load(Ordering::SeqCst)
 }
 
-#[cfg(windows)]
 mod windows_constants {
     use super::*;
     /// 设备节点实例句柄（cfgmgr32 中实质为 `u32`，32 位与 64 位 Windows 均为 `u32`）。
@@ -103,11 +94,7 @@ mod windows_constants {
         pid: 19,
     };
 }
-#[cfg(windows)]
 #[allow(unused_imports)]
 pub use enumerate::WinUsbDeviceInfo;
-#[cfg(not(windows))]
-pub use libusb_backend::LibusbDeviceInfo as WinUsbDeviceInfo;
 pub use transport::{FastbootClient as WinUsbFastbootClient, PieceStage, ResponseLine};
-#[cfg(windows)]
 pub(crate) use windows_constants::*;

@@ -1,16 +1,18 @@
 # fastboot-rs
 
-> 一个用 **纯 Rust** 编写的跨平台 Fastboot 协议命令行工具 —— Windows 单文件零 DLL（约 234 KB），Linux/macOS 基于 vendored libusb 静态链接（运行时同样零外部库）。
+> 一个用 **纯 Rust** 编写的 Windows 平台 Fastboot 协议命令行工具（32/64 位）—— **单文件、零外部 DLL**，除 Windows USB 系统绑定外全部自研。
 
-`fastboot-rs` 旨在替代 Android 平台工具包里的 `fastboot`。USB 后端按平台选择：Windows 直接使用系统自带的 WinUSB / `androidusb.sys`（零 DLL）；Linux/macOS 使用静态编译的 libusb（`rusb` vendored），运行时同样不需要外部动态库。错误层与 CLI 解析均为自实现，镜像处理能力来自零第三方依赖的 `fs-toolkit`。
+`fastboot-rs` 旨在替代 Android 平台工具包里的 `fastboot.exe`。USB 传输直接使用系统自带的 WinUSB / `androidusb.sys`（零外部 DLL）。
+
+**自研范围**：除「密码学」与「USB 读写」外，其余能力全部自行实现——CLI 解析、错误层、i18n、Android sparse 编解码、ext4/f2fs 镜像生成与解析、boot/super/gpt/payload 解析、压缩/归档算法等均在本仓库源码内（`src/fstoolkit/` 为源码吸收自 [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs) 的自研实现，MIT，同一作者）。
 
 ## 特性
 
-- **跨平台**：Windows（x86_64 / i686，WinUSB/androidusb.sys）与 Linux/macOS（rusb + 静态 libusb）共用同一套 Fastboot 协议层。
-- **单文件零外部库**：Windows 只导入系统 DLL；Linux/macOS 的 libusb 以 vendored 方式静态链接，运行时无需 `libusb.so`/`AdbWinApi.dll` 等外部文件。
-- **极简依赖**：除平台 USB 绑定外，仅依赖零第三方依赖的 `fs-toolkit`（离线镜像）与 `rusb`（非 Windows USB）。
+- **仅 Windows（32/64 位）**：默认 `x86_64-pc-windows-msvc`，32 位用 `--target i686-pc-windows-msvc`。
+- **单文件零 DLL**：USB 后端完全基于系统驱动，运行时不需要 `libusb`、`AdbWinApi.dll` 等任何外部文件。
+- **零第三方运行时依赖**：唯一依赖是 Windows 系统 API 绑定 `windows-sys`（已 vendor 到仓库内，离线可构建）。
 - **自实现文件系统与镜像处理**：纯 Rust 生成最小 ext4 / f2fs 镜像（用于 `format`），以及 Android sparse 镜像解析（用于 `flash`），无需 `mke2fs` / `make_f2fs`。
-- **离线镜像工具（`image` 命令族）**：刷机前可在主机侧探测/遍历 ext4/f2fs/erofs、展开 sparse、解析 boot/super/gpt/payload 镜像；该命令族跨平台可用（Linux/macOS 亦可），无需连接设备。底层复用零依赖的 `fs-toolkit`。
+- **离线镜像工具（`image` 命令族）**：刷机前可在主机侧探测/遍历 ext4/f2fs/erofs、展开 sparse、解析 boot/super/gpt/payload 镜像，无需连接设备。实现全部在本仓库内（`src/fstoolkit/`）。
 - **协议输出与原生 fastboot 对齐**：`(bootloader) ...`、`OKAY [  X.XXXs]`、`FAILED (remote: '...')`、`Finished. Total time: X.XXXs` 等格式一致。
 
 ## 构建
@@ -21,9 +23,6 @@
 cargo build --release
 # 32 位 Windows
 cargo build --release --target i686-pc-windows-msvc
-# Linux / macOS
-cargo build --release --target x86_64-unknown-linux-gnu
-cargo build --release --target aarch64-apple-darwin
 ```
 
 产物位于 `target/<target>/release/fastboot-rs[.exe]`。
@@ -80,7 +79,7 @@ fastboot-rs [全局选项] <命令> [参数]
 
 ### 离线镜像工具（`image` 命令族）
 
-无需连接设备，可跨平台运行。详见 `fastboot-rs image --help`。
+无需连接设备，纯本地处理。详见 `fastboot-rs image --help`。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -105,52 +104,56 @@ fastboot-rs [全局选项] <命令> [参数]
 | --- | --- |
 | `src/usb/mod.rs` | USB 后端模块根：平台分发、共享常量、调试开关 |
 | `src/usb/enumerate.rs` | （Windows）SetupAPI 设备枚举与序列号读取（hub 描述符 → 设备树 → 协议层三级回退） |
-| `src/usb/libusb_backend.rs` | （Linux/macOS）libusb 设备枚举、bulk 读写、ZLP、内核驱动剥离 |
-| `src/usb/transport.rs` | 跨平台 Fastboot 协议与刷写；底层原语按平台走 WinUSB 或 libusb |
+| `src/usb/transport.rs` | Fastboot 协议与刷写（WinUSB + `androidusb.sys` 复合管道） |
 | `src/usb/macros.rs` | `debug!` 调试输出宏 |
 | `src/main.rs` | 手写 CLI 解析器与命令分发（不依赖 `clap`），与原生 fastboot 输出格式对齐 |
 | `src/ext4.rs` / `src/f2fs.rs` | 纯 Rust 生成最小 ext4 / f2fs 镜像，供 `format` 使用 |
 | `src/sparse.rs` | Android sparse 镜像解析，供 `flash` 使用 |
-| `src/imagetool.rs` | 离线镜像工具族：基于 `fs-toolkit` 的探测/遍历/sparse 展开/boot/super/gpt/payload 解析 |
+| `src/imagetool.rs` | 离线镜像工具族：探测/遍历/sparse 展开/boot/super/gpt/payload 解析 |
+| `src/fstoolkit/` | 内嵌自研实现（源码吸收自 fs_toolkit-rs）：ext4/f2fs/erofs/sparse/gpt/super/boot/payload/压缩/归档/crypto |
+| `src/usb_dev_stub.rs` | **仅开发期**：非 Windows 编译桩，让纯逻辑单测可在 CI 跑；非支持平台 |
 | `src/usb/transport.rs::windows_connect` | （Windows）WinUSB/androidusb.sys 连接实现（三条打开回退链） |
 
 设备通信部分为 **纯同步、无异步运行时**（fastboot 协议严格顺序请求/响应），公共方法均为 `&mut self`，无 `Arc<Mutex>` 开销。
 
 ### 开发与验证
 
-工具链使用 nightly（edition 2024）。USB 后端按平台条件编译，因此在 Linux/macOS 上也能跑完整的格式检查与测试：
+工具链使用 nightly（edition 2024）。USB 部分仅 Windows 可用；纯逻辑单测可在任意开发机运行（非 Windows 走 `usb_dev_stub` 编译桩）：
 
 ```bash
-# 跨平台逻辑与单测（Linux 示例）
+# 交付目标：Windows 32/64 位
+cargo +nightly check --target x86_64-pc-windows-msvc
+cargo +nightly check --target i686-pc-windows-msvc
+cargo +nightly build --release --target x86_64-pc-windows-msvc
+
+# 纯逻辑质量门禁（开发机本地 / CI）
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
-cargo +nightly test --target x86_64-unknown-linux-gnu
-# 核心交付平台（Windows）编译检查
-cargo +nightly check --target x86_64-pc-windows-msvc
+cargo +nightly test  --target x86_64-unknown-linux-gnu
 ```
 
-## Linux / macOS 权限配置
+## 工具链与依赖固化（国内源 / 离线构建）
 
-### Linux udev 规则
-
-普通用户默认无权访问 USB 设备。安装规则后重新插拔设备即可（无需 root）：
+本仓库的开发环境全部固化在 `/workspace` 内，不依赖系统全局安装：
 
 ```bash
-# /etc/udev/rules.d/51-android.rules
-SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666", GROUP="plugdev"  # Google / fastbootd
-SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", MODE="0666", GROUP="plugdev"  # MediaTek
-SUBSYSTEM=="usb", ATTR{idVendor}=="05c6", MODE="0666", GROUP="plugdev"  # Qualcomm
-# 按需追加你设备的 VID；也可用通配覆盖全部：
-# SUBSYSTEM=="usb", MODE="0666"
-
-sudo udevadm control --reload-rules && sudo udevadm trigger
+export RUSTUP_HOME=/workspace/.rustup    # Rust 工具链（nightly）
+export CARGO_HOME=/workspace/.cargo      # cargo 缓存与国内源配置
 ```
 
-验证：`fastboot-rs devices` 应列出设备序列号。若报 `初始化 libusb 失败`，先确认 libusb 可用并检查权限。
+- **国内源**：`$CARGO_HOME/config.toml` 已将 crates.io 替换为 `rsproxy.cn`（sparse 协议），备用 tuna / ustc 已注释保留。
+- **依赖固化**：所有依赖已 `cargo vendor` 到项目内 `vendor/`，项目 `.cargo/config.toml` 指向 `vendored-sources`，
+  因此**完全离线**也能构建（可加 `--offline` 验证）。
 
-### macOS
+更新依赖的流程：
 
-无需额外驱动或 udev 规则，直接运行即可。若设备被其他工具占用（如官方 fastboot/ADB），先断开其连接。
+```bash
+# 1) 暂时注释项目 .cargo/config.toml 里的 replace-with = "vendored-sources"
+cargo update
+cargo vendor vendor          # 走 $CARGO_HOME 配置的国内源
+# 2) 恢复配置后验证
+cargo check --offline --target x86_64-pc-windows-msvc
+```
 
 ## 注意事项 / 已知限制
 

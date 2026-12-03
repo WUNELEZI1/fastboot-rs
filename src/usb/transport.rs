@@ -6,13 +6,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(windows)]
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Parent, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
-#[cfg(windows)]
 use windows_sys::Win32::Devices::Usb::{
     IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
     USB_CONFIGURATION_DESCRIPTOR_TYPE, USB_DESCRIPTOR_REQUEST, USB_DESCRIPTOR_REQUEST_0,
@@ -22,55 +20,38 @@ use windows_sys::Win32::Devices::Usb::{
     WinUsb_Initialize, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe,
     WinUsb_SetPipePolicy, WinUsb_WritePipe,
 };
-#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     TRUE,
 };
-#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
     WriteFile,
 };
-#[cfg(windows)]
 use windows_sys::Win32::System::IO::DeviceIoControl;
-#[cfg(windows)]
 use windows_sys::core::GUID;
 
 use crate::error::Result;
 use crate::usb::WinUsbDeviceInfo;
-#[cfg(windows)]
 use crate::usb::enumerate::{collect_interface_paths, parse_vid_pid, read_interface_path};
-#[cfg(windows)]
 use crate::usb::{DEVINST, FASTBOOT_ENUM_GUIDS, GUID_USB_HUB};
 
 /// 批量传输（读）超时（毫秒）。离线命令后设备不回包时，避免 `read_raw` 无限阻塞。
 const READ_TIMEOUT_MS: u32 = 2000;
 /// WinUSB 管道策略：传输超时（按 usbioctl.h 取值 0x03）。
-#[cfg(windows)]
 const PIPE_TRANSFER_TIMEOUT: u32 = 0x03;
 /// USB 端点传输类型：BULK。
-#[cfg(windows)]
 const ENDPOINT_TRANSFER_TYPE_BULK: u8 = 0x02;
 /// `USB_CONNECTION_STATUS::DeviceConnected`。
-#[cfg(windows)]
 const USB_CONNECTION_STATUS_CONNECTED: u32 = 1;
 
 /// 判断错误是否为「端点读超时」（错误码 121 / `ERROR_SEM_TIMEOUT`），用于重操作期间的有限重试。
-#[cfg(windows)]
 fn is_sem_timeout(e: &crate::error::Error) -> bool {
     e.to_string().contains("错误码 121")
 }
 
-#[cfg(not(windows))]
-fn is_sem_timeout(e: &crate::error::Error) -> bool {
-    let m = e.to_string();
-    m.contains("Timeout") || m.contains("超时") || m.contains("busy")
-}
-
 // ==================== 传输后端 ====================
 
-#[cfg(windows)]
 enum Transport {
     /// androidusb.sys 复合接口：接口句柄 + 批量读写管道句柄。
     Composite {
@@ -87,17 +68,9 @@ enum Transport {
     },
 }
 
-#[cfg(not(windows))]
-enum Transport {
-    Libusb(crate::usb::libusb_backend::LibusbTransport),
-}
-
-#[cfg(windows)]
 unsafe impl Send for Transport {}
-#[cfg(windows)]
 unsafe impl Sync for Transport {}
 
-#[cfg(windows)]
 impl Drop for Transport {
     fn drop(&mut self) {
         unsafe {
@@ -178,19 +151,11 @@ pub struct FastbootClient {
 impl FastbootClient {
     /// 枚举所有 Fastboot 设备。序列号直接读取 USB 设备描述符，无需连接设备，故同步返回。
     pub fn enumerate() -> Result<Vec<WinUsbDeviceInfo>> {
-        #[cfg(windows)]
-        {
-            Ok(unsafe { crate::usb::enumerate::find_fastboot_devices() })
-        }
-        #[cfg(not(windows))]
-        {
-            crate::usb::libusb_backend::enumerate_devices()
-        }
+        Ok(unsafe { crate::usb::enumerate::find_fastboot_devices() })
     }
 
     /// 轻量候选枚举：返回所有「真正 Fastboot 接口」(FF/42/03) 的 `(VID, PID)`，`reboot` 后轮询用。
     /// 只校验接口描述符、不读序列号，开销可控；每条候选都做 FF/42/03 校验，拒绝 ADB/MTP。
-    #[cfg(windows)]
     pub fn enumerate_candidates() -> Vec<(u16, u16)> {
         let mut out: Vec<(u16, u16)> = Vec::new();
         for guid in FASTBOOT_ENUM_GUIDS {
@@ -209,40 +174,13 @@ impl FastbootClient {
         out
     }
 
-    #[cfg(not(windows))]
-    pub fn enumerate_candidates() -> Vec<(u16, u16)> {
-        crate::usb::libusb_backend::enumerate_candidates()
-    }
-
     /// 连接到 Fastboot 设备。
-    #[cfg(windows)]
     pub fn connect(info: &WinUsbDeviceInfo) -> Result<Self> {
         unsafe { windows_connect::connect_device(info) }
     }
 
-    #[cfg(not(windows))]
-    pub fn connect(info: &WinUsbDeviceInfo) -> Result<Self> {
-        use crate::usb::libusb_backend::Handle;
-        let handle = Handle::open(info)?;
-        let max_out = info.max_packet_out;
-        let max_in = max_out.max(64).max(1024);
-        Ok(Self {
-            transport: Transport::Libusb(crate::usb::libusb_backend::LibusbTransport {
-                handle: std::sync::Arc::new(handle),
-                bulk_in: info.bulk_in,
-                bulk_out: info.bulk_out,
-                max_packet_out: max_out,
-            }),
-            max_out,
-            max_in,
-            vid: info.vendor_id,
-            pid: info.product_id,
-        })
-    }
-
     // ---- 底层 USB 通信 ----
 
-    #[cfg(windows)]
     fn send_data(&mut self, data: &[u8]) -> Result<()> {
         unsafe {
             match &self.transport {
@@ -280,19 +218,6 @@ impl FastbootClient {
         Ok(())
     }
 
-    #[cfg(not(windows))]
-    fn send_data(&mut self, data: &[u8]) -> Result<()> {
-        match &self.transport {
-            Transport::Libusb(t) => crate::usb::libusb_backend::write_chunked(
-                &t.handle,
-                t.bulk_out,
-                data,
-                t.max_packet_out,
-                std::time::Duration::from_millis(5000),
-            ),
-        }
-    }
-
     /// 从 IN 端点读取响应。`SEM_TIMEOUT(121)` 时有限重试，给设备留出重操作时间。
     fn read_raw(&mut self) -> Result<Vec<u8>> {
         const MAX_TIMEOUT_RETRIES: u32 = 60;
@@ -308,7 +233,6 @@ impl FastbootClient {
         unreachable!()
     }
 
-    #[cfg(windows)]
     fn read_raw_once(&mut self) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; self.max_in.max(64).max(1024)];
         let mut transferred = 0u32;
@@ -344,20 +268,6 @@ impl FastbootClient {
             }
         }
         buf.truncate(transferred as usize);
-        Ok(buf)
-    }
-
-    #[cfg(not(windows))]
-    fn read_raw_once(&mut self) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; self.max_in.max(64).max(1024)];
-        let transferred = match &self.transport {
-            Transport::Libusb(t) => t.handle.read_bulk(
-                t.bulk_in,
-                &mut buf,
-                std::time::Duration::from_millis(READ_TIMEOUT_MS as u64),
-            )?,
-        };
-        buf.truncate(transferred);
         Ok(buf)
     }
 
@@ -426,7 +336,6 @@ impl FastbootClient {
     }
 
     /// 主动关闭 USB 连接，释放句柄，让设备干净地重新枚举（reboot 后必需）。
-    #[cfg(windows)]
     pub fn close(&mut self) {
         unsafe {
             match &self.transport {
@@ -462,11 +371,6 @@ impl FastbootClient {
     }
 
     /// 主动关闭 USB 连接（libusb 通过释放接口实现）。
-    #[cfg(not(windows))]
-    pub fn close(&mut self) {
-        let Transport::Libusb(t) = &self.transport;
-        t.handle.release();
-    }
 
     /// 获取单个变量（优先 OKAY 数据，其次 INFO 文本）。
     pub fn get_var(&mut self, name: &str) -> Result<String> {
@@ -515,7 +419,7 @@ impl FastbootClient {
         mut on_piece: Option<&mut dyn FnMut(PieceStage, usize, usize, usize)>,
     ) -> Result<()> {
         let block = self.safe_block_size();
-        match crate::sparse::SparseImage::parse(image_data) {
+        match crate::fstoolkit::image::sparse::SparseImage::parse(image_data) {
             Ok(img) => {
                 self.maybe_resize_for_flash(partition, img.expanded_size())?;
                 let max = self.max_download_size();
@@ -542,7 +446,7 @@ impl FastbootClient {
                     Ok(())
                 }
             }
-            Err(crate::sparse::SparseError::NotSparse) => {
+            Err(crate::fstoolkit::image::sparse::SparseError::NotSparse) => {
                 self.maybe_resize_for_flash(partition, image_data.len() as u64)?;
                 self.flash_raw(partition, image_data, block, progress)
             }
@@ -720,7 +624,7 @@ impl FastbootClient {
         self.run_cmd_check("signature")
     }
 
-    /// 格式化分区，自实现 ext4 / f2fs / raw 镜像（见 [`crate::ext4`] / [`crate::f2fs`]）。
+    /// 格式化分区，自实现 ext4 / f2fs / raw 镜像（见 [`crate::ext4`] 与 `fstoolkit::fs::f2fs`）。
     pub fn format_partition(&mut self, partition: &str, fs_type: Option<&str>) -> Result<()> {
         let size_str = self.get_var(&format!("partition-size:{partition}"))?;
         let size = crate::ext4::parse_u64_hex(&size_str)?;
@@ -747,7 +651,7 @@ impl FastbootClient {
                     "文件系统: f2fs (分区: '{}', 大小: {} 字节)",
                     partition, size
                 );
-                let prefix = crate::f2fs::create_minimal_f2fs(size);
+                let prefix = crate::fstoolkit::fs::f2fs::create_minimal_f2fs(size);
                 self.flash_sparse_from_prefix(partition, &prefix)?;
             }
             "raw" => {
@@ -778,7 +682,7 @@ impl FastbootClient {
             debug!("format 前 erase {partition} 失败（忽略，继续写结构）: {e}");
         }
         let mut sparse = Vec::new();
-        crate::sparse::SparseImage::write_partition_sparse(
+        crate::fstoolkit::image::sparse::SparseImage::write_partition_sparse(
             prefix,
             4096,
             prefix.len() as u64,
@@ -809,7 +713,7 @@ impl FastbootClient {
     fn flash_sparse(
         &mut self,
         partition: &str,
-        img: &crate::sparse::SparseImage<'_>,
+        img: &crate::fstoolkit::image::sparse::SparseImage<'_>,
         block: usize,
         progress: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
@@ -818,7 +722,7 @@ impl FastbootClient {
         }
         for chunk in img.chunks() {
             match chunk {
-                crate::sparse::SparseChunk::Raw(d) => {
+                crate::fstoolkit::image::sparse::SparseChunk::Raw(d) => {
                     let mut off = 0;
                     while off < d.len() {
                         let n = (d.len() - off).min(block);
@@ -831,13 +735,13 @@ impl FastbootClient {
                         off += n;
                     }
                 }
-                crate::sparse::SparseChunk::Fill { value, bytes } => {
+                crate::fstoolkit::image::sparse::SparseChunk::Fill { value, bytes } => {
                     self.download_fill(partition, value, bytes, block, progress.clone())?;
                 }
-                crate::sparse::SparseChunk::DontCare(bytes) => {
+                crate::fstoolkit::image::sparse::SparseChunk::DontCare(bytes) => {
                     self.download_zero(partition, bytes, block, progress.clone())?;
                 }
-                crate::sparse::SparseChunk::Crc(_) => {}
+                crate::fstoolkit::image::sparse::SparseChunk::Crc(_) => {}
             }
         }
         Ok(())
@@ -1008,7 +912,6 @@ impl DataDownload<'_> {
     }
 }
 
-#[cfg(windows)]
 mod windows_connect {
     use super::*;
 
@@ -1757,7 +1660,6 @@ mod windows_connect {
     }
 }
 
-#[cfg(windows)]
 pub(crate) use windows_connect::{
     is_fastboot_interface, read_serial_via_fastboot, read_serial_via_hub,
 };

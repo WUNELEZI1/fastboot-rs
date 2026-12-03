@@ -1,3 +1,20 @@
+# 项目级 cargo 配置：依赖已 vendor 到 ./vendor，离线可完整构建。
+#
+# 工具链（已固化在 /workspace 内）：
+#   export RUSTUP_HOME=/workspace/.rustup
+#   export CARGO_HOME=/workspace/.cargo
+#
+# 更新依赖时（需临时放开 vendor）：
+#   1) 注释掉 [source.crates-io] 的 replace-with
+#   2) 国内源由 $CARGO_HOME/config.toml 提供（rsproxy sparse）
+#   3) cargo update && cargo vendor vendor
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
 [build]
 # 仅 Windows：默认 64 位（x86_64）。构建 32 位时执行：
 #   cargo build --release --target i686-pc-windows-msvc
