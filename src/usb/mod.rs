@@ -13,10 +13,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
-use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_HUB;
-use windows_sys::Win32::Foundation::DEVPROPKEY;
-use windows_sys::core::GUID;
+use crate::winapi::{DEVPROPKEY, GUID, GUID_DEVINTERFACE_USB_DEVICE, GUID_DEVINTERFACE_USB_HUB};
 
 #[macro_use]
 mod macros;

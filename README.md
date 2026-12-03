@@ -1,10 +1,11 @@
 # fastboot-rs
 
-用 **纯 Rust** 重写的 Windows fastboot（32/64 位）：**命令、选项、帮助文本与输出格式完全对齐 AOSP fastboot**，单文件、零外部 DLL，除 Windows USB 系统绑定外全部自研。
+用 **纯 Rust** 重写的 Windows fastboot（32/64 位）：**命令、选项、帮助文本与输出格式完全对齐 AOSP fastboot**，单文件、零外部 DLL、**零第三方 crate**，全部自研。
 
 - 体积：约 **458 KB**（官方 android-tools-fastboot 34.0.4 约 494 KB）
-- 依赖：仅 `windows-sys`（系统 API 绑定，已 vendor，离线可构建）
-- 自研：CLI 解析、错误层、sparse 编解码、ext4/f2fs 最小镜像、boot 镜像构建、zip/deflate、TCP 传输
+- 依赖：**无**。Windows 系统调用由 `src/winapi.rs` 自行声明（`extern "system"`），
+  仓库无 vendor 目录、无 crates.io 索引需求，`cargo build` 完全离线可用
+- 自研：Win32 FFI 绑定、CLI 解析、错误层、sparse 编解码、ext4/f2fs 最小镜像、boot 镜像构建、zip/deflate、TCP 传输
 
 ## 命令集（与官方 `fastboot --help` 一致）
 
@@ -51,6 +52,13 @@ cargo build --release --target i686-pc-windows-msvc    # 32 位
 
 产物只导入系统 DLL：`kernel32` / `setupapi` / `winusb` / `cfgmgr32` / `ws2_32` 等。
 
+依赖树只有本包自身：
+
+```console
+$ cargo tree
+fastboot-rs v0.1.0 (/workspace/fastboot-rs)
+```
+
 ### release 配置（体积/性能折中）
 
 ```toml
@@ -90,6 +98,7 @@ export WINEPREFIX=/workspace/.wine32 WINEARCH=win32
 | 模块 | 职责 |
 | --- | --- |
 | `src/main.rs` | CLI 解析与命令分发（手写，零依赖），官方输出格式 |
+| `src/winapi.rs` | **自写 Win32 FFI 绑定**：SetupAPI / WinUSB / kernel32 的 24 个函数、结构体与常量；内含编译期布局断言（x86 `packed(1)`、x64 默认对齐，`cbSize` 分别 6/8） |
 | `src/usb/` | WinUSB/androidusb.sys 枚举与传输（`FF/42/03` 接口识别） |
 | `src/fastboot_tcp.rs` | Fastboot over TCP（FB01 握手、NUL 分帧） |
 | `src/ext4.rs` | 自研最小 ext4 镜像生成（`format` 回退路径） |

@@ -35,6 +35,8 @@ mod usb;
 #[cfg(not(windows))]
 #[path = "usb_dev_stub.rs"]
 mod usb;
+#[cfg(windows)]
+mod winapi;
 
 use std::fs;
 use std::path::PathBuf;

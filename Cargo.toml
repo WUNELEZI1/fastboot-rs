@@ -4,30 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# 除 Windows USB 系统绑定（windows-sys）外无任何第三方运行时依赖；
-# 文件系统/镜像处理已吸收 fs_toolkit 源码为内置模块 src/fstoolkit。
+# 零第三方依赖：Windows 系统调用由 src/winapi.rs 自行声明（extern "system"），
+# 镜像/文件系统处理为内嵌自研实现（src/fstoolkit）。
 
-# windows-sys 默认 feature 为空（default = []），下列 6 项均为代码实际引用，
-# 已逐一验证「移除即编译失败」，无冗余：
-#   Win32_Devices_Usb                        WinUsb_* / GUID_DEVINTERFACE_USB_*
-#   Win32_Devices_DeviceAndDriverInstallation SetupDi* / CM_Get_Parent
-#   Win32_Devices_Properties                 CM_Get_DevNode_PropertyW（序列号回退）
-#   Win32_Foundation                         HANDLE / CloseHandle / DEVPROPKEY / GetLastError
-#   Win32_Storage_FileSystem                 CreateFileW / ReadFile / WriteFile
-#   Win32_Security                           CreateFileW 参数类型 SECURITY_ATTRIBUTES 所需
-#   Win32_System_IO                          DeviceIoControl（hub 端点/描述符查询）
-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.61"
-default-features = false
-features = [
-    "Win32_Devices_Usb",
-    "Win32_Devices_DeviceAndDriverInstallation",
-    "Win32_Devices_Properties",
-    "Win32_Foundation",
-    "Win32_Storage_FileSystem",
-    "Win32_Security",
-    "Win32_System_IO",
-]
 
 # 开发构建：编译速度最快、调试信息全开、体积最大
 [profile.dev]
