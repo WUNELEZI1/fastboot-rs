@@ -30,8 +30,6 @@ mod ext4;
 mod fastboot_tcp;
 mod fstoolkit;
 mod i18n;
-mod imagetool;
-mod progress;
 #[cfg(windows)]
 mod usb;
 #[cfg(not(windows))]
@@ -44,7 +42,6 @@ use std::process;
 use std::time::Instant;
 
 use crate::error::Result;
-use progress::Progress;
 use usb::{ResponseLine, WinUsbFastbootClient};
 
 /// 设备命令分发使用的客户端类型（Windows WinUSB 后端）。
@@ -68,8 +65,7 @@ fn main() {
 }
 
 fn run() -> Result<i32> {
-    i18n::detect_env();
-    let raw: Vec<String> = i18n::extract_from_args(std::env::args().skip(1).collect());
+    let raw: Vec<String> = std::env::args().skip(1).collect();
 
     // ---------- 解析全局选项 + 位置参数 ----------
     let mut serial: Option<String> = None;
@@ -81,7 +77,6 @@ fn run() -> Result<i32> {
     // 对齐官方 fastboot 的扩展参数
     let mut cmdline: Option<String> = None; // -c/--cmdline
     let mut base: Option<String> = None; // -b/--base
-    let mut product: Option<String> = None; // -p/--product（flashall 镜像目录）
     let mut sparse_limit: Option<String> = None; // -S/--sparse-limit
     let mut set_active: Option<String> = None; // --set-active[=<slot>]
     let mut disable_verity = false; // --disable-verity
@@ -145,13 +140,6 @@ fn run() -> Result<i32> {
                 raw.get(i + 1)
                     .cloned()
                     .unwrap_or_else(|| missing("-b/--base", i18n::t("n_base"))),
-            );
-            i += 2;
-        } else if a == "-p" || a == "--product" {
-            product = Some(
-                raw.get(i + 1)
-                    .cloned()
-                    .unwrap_or_else(|| missing("-p/--product", i18n::t("n_product"))),
             );
             i += 2;
         } else if a == "-S" || a == "--sparse-limit" {
@@ -286,18 +274,8 @@ fn run() -> Result<i32> {
         }
     }
 
-    // `image` 为离线镜像工具族：必须在全局 help/version 之前拦截，
-    // 这样 `image --help` 走镜像工具自己的帮助，而非全局帮助。
-    if positionals.first().map(String::as_str) == Some("image") {
-        let mut img_args: Vec<String> = positionals[1..].to_vec();
-        if help {
-            img_args.push("--help".to_string());
-        }
-        return imagetool::dispatch(&img_args).map(|code| code.unwrap_or(0));
-    }
-
     if version {
-        println!("fastboot-rs 0.1.0");
+        print_version();
         return Ok(0);
     }
     if help {
@@ -320,7 +298,7 @@ fn run() -> Result<i32> {
 
     match sub.as_str() {
         "version" => {
-            println!("fastboot-rs 0.1.0");
+            print_version();
             return Ok(0);
         }
         "help" => {
@@ -345,7 +323,6 @@ fn run() -> Result<i32> {
         | "reboot-recovery"
         | "reboot-fastboot"
         | "continue"
-        | "powerdown"
         | "set-active"
         | "set_active"
         | "flashing"
@@ -355,16 +332,9 @@ fn run() -> Result<i32> {
         | "create-logical-partition"
         | "boot"
         | "stage"
-        | "append"
         | "upload"
         | "fetch"
         | "get_staged"
-        | "wait-for-device"
-        | "wait-for-bootloader"
-        | "wait-for-fastboot"
-        | "wait-for-fastbootd"
-        | "wait-for-recovery"
-        | "wait-for-disconnect"
         | "flashall"
         | "flash:raw"
         | "update"
@@ -372,8 +342,7 @@ fn run() -> Result<i32> {
         | "update-super"
         | "gsi"
         | "snapshot-update"
-        | "signature"
-        | "wipe" => {}
+        | "signature" => {}
         _ => {
             eprintln!("{}", i18n::tr("unknown_command", &[sub]));
             eprintln!("{}", i18n::t("see_help"));
@@ -382,30 +351,6 @@ fn run() -> Result<i32> {
     }
 
     usb::set_debug(debug);
-
-    // wait-for-* 系列：设备可能尚未出现，先做状态等待（无限，Ctrl-C 中断），再走正常流程。
-    // wait-for-disconnect 等设备消失后直接返回，无需连接。
-    if sub == "wait-for-disconnect" {
-        wait_for_disconnect();
-        let start_total = Instant::now();
-        let start = Instant::now();
-        println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
-        println!(
-            "Finished. Total time: {:.3}s",
-            start_total.elapsed().as_secs_f64()
-        );
-        return Ok(0);
-    }
-    if matches!(
-        sub.as_str(),
-        "wait-for-device"
-            | "wait-for-bootloader"
-            | "wait-for-fastboot"
-            | "wait-for-fastbootd"
-            | "wait-for-recovery"
-    ) {
-        wait_for_device_online(&serial);
-    }
 
     let mut fb = connect_fastboot(&serial)?;
 
@@ -454,7 +399,6 @@ fn run() -> Result<i32> {
                 &serial,
                 start_total,
                 DispatchOpts {
-                    product: &product,
                     cmdline: &cmdline,
                     base: &base,
                     sparse_limit: &sparse_limit,
@@ -489,7 +433,6 @@ fn run() -> Result<i32> {
         &serial,
         start_total,
         DispatchOpts {
-            product: &product,
             cmdline: &cmdline,
             base: &base,
             sparse_limit: &sparse_limit,
@@ -518,7 +461,6 @@ fn run() -> Result<i32> {
 
 /// flashall / boot 等命令所需的全局选项（由 run() 从命令行解析后传入）。
 struct DispatchOpts<'a> {
-    product: &'a Option<String>,
     cmdline: &'a Option<String>,
     base: &'a Option<String>,
     sparse_limit: &'a Option<String>,
@@ -629,9 +571,8 @@ fn dispatch(
             })?;
             let target = resolve_partition(fb, partition, slot);
             let start = Instant::now();
-            let p = Progress::spinner(&i18n::tr("erasing", &[&target]));
+            step_label(&i18n::tr("erasing", &[&target]));
             run_command(fb, &format!("erase:{target}"), start, start_total, true)?;
-            p.finish();
         }
         "flash" => {
             let partition = rest.first().ok_or_else(|| {
@@ -646,12 +587,9 @@ fn dispatch(
             let image_path = match rest.get(1) {
                 Some(p) => PathBuf::from(p.as_str()),
                 None => {
-                    let dir = if let Some(p) = opts.product {
-                        PathBuf::from(p.as_str())
-                    } else if let Ok(out) = std::env::var("ANDROID_PRODUCT_OUT") {
-                        PathBuf::from(out)
-                    } else {
-                        PathBuf::from(".")
+                    let dir = match std::env::var("ANDROID_PRODUCT_OUT") {
+                        Ok(out) => PathBuf::from(out),
+                        Err(_) => PathBuf::from("."),
                     };
                     let guessed = dir.join(format!("{partition}.img"));
                     if !guessed.is_file() {
@@ -739,7 +677,7 @@ fn dispatch(
             let start = Instant::now();
             match fb.format_partition(&target, fs_type, size_override) {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -768,7 +706,7 @@ fn dispatch(
             if matches!(mode, "fastboot" | "fastbootd") {
                 if is_already_fastbootd(fb) {
                     let start_cmd = Instant::now();
-                    println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -801,7 +739,7 @@ fn dispatch(
             // 官方 fastboot 行为：先查 is-userspace，若已在 fastbootd 则无需重启。
             if is_already_fastbootd(fb) {
                 let start_cmd = Instant::now();
-                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
                 println!(
                     "Finished. Total time: {:.3}s",
                     start_total.elapsed().as_secs_f64()
@@ -814,7 +752,6 @@ fn dispatch(
             wait_for_fastboot_return(serial, "fastboot", Some(orig));
         }
         "continue" => send_no_resp(fb, "continue", start_total)?,
-        "powerdown" => send_no_resp(fb, "powerdown", start_total)?,
         "set-active" | "set_active" => {
             let slot_name = rest.first().ok_or_else(|| {
                 anyhow!(
@@ -941,7 +878,7 @@ fn dispatch(
             let start = Instant::now();
             match fb.create_logical_partition(&target, size) {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -962,15 +899,9 @@ fn dispatch(
                     i18n::tr("missing_arg", &["boot", i18n::t("n_kernel")])
                 )
             })?;
-            // 官方顺序：KERNEL [RAMDISK [SECOND]]
+            // 官方顺序：KERNEL [RAMDISK [SECOND]]；主机侧先打包成 boot 镜像再下载启动。
             let ramdisk = rest.get(1).map(|s| s.as_str());
             let second = rest.get(2).map(|s| s.as_str());
-            if let Some(c) = &opts.cmdline {
-                eprintln!("{}", i18n::tr("cmdline_hint", &[c]));
-            }
-            if let Some(b) = &opts.base {
-                eprintln!("{}", i18n::tr("base_hint", &[b]));
-            }
             let kdata = fs::read(kernel)
                 .map_err(|e| anyhow!("{}", i18n::tr("read_kernel_failed", &[&e.to_string()])))?;
             let rdata = ramdisk
@@ -979,24 +910,30 @@ fn dispatch(
                         anyhow!("{}", i18n::tr("read_ramdisk_failed", &[&e.to_string()]))
                     })
                 })
-                .transpose()?;
+                .transpose()?
+                .unwrap_or_default();
             let sdata = second
                 .map(|p| {
                     fs::read(p)
                         .map_err(|e| anyhow!("{}", i18n::tr("read_file_failed", &[&e.to_string()])))
                 })
-                .transpose()?;
+                .transpose()?
+                .unwrap_or_default();
+            println!("creating boot image...");
+            let img = build_boot_image(&opts, &kdata, &rdata, &sdata)?;
+            println!("creating boot image - {} bytes", img.len());
+            step_label(&format!(
+                "Sending 'boot.img' ({} KB)",
+                img.len().div_ceil(1024)
+            ));
             let start = Instant::now();
-            match fb.boot(&kdata, rdata.as_deref(), sdata.as_deref()) {
+            match fb.boot(&img, None, None) {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
-                    println!(
-                        "Finished. Total time: {:.3}s",
-                        start_total.elapsed().as_secs_f64()
-                    );
+                    step_okay(start);
+                    finished(start_total);
                 }
                 Err(e) => {
-                    eprintln!("FAILED (remote: '{e}')");
+                    step_failed(&format!("remote: '{e}'"));
                     eprintln!("fastboot: error: Command failed");
                     process::exit(1);
                 }
@@ -1005,7 +942,7 @@ fn dispatch(
         // 把数据下载到设备 buffer（不 flash、不 boot）。`append` 与 `stage` 等价：
         // 两者从主机视角都是「下载数据到设备 buffer」，区别仅在于设备是否覆盖/追加，
         // 由设备端实现决定（AOSP fastboot 把 append 当作 stage 的同义命令）。
-        "stage" | "append" => {
+        "stage" => {
             let file = rest
                 .first()
                 .ok_or_else(|| anyhow!("{}", i18n::tr("missing_arg", &[sub, i18n::t("n_file")])))?;
@@ -1014,7 +951,7 @@ fn dispatch(
             let start = Instant::now();
             match fb.download(&data, None) {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1051,7 +988,7 @@ fn dispatch(
             match fb.get_staged_to_file(&mut f) {
                 Ok(size) => {
                     println!("Got staged ({size} bytes) to {out_file:?}");
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1064,32 +1001,6 @@ fn dispatch(
                 }
             }
         }
-        // 擦除用户数据（等价于 `-w` 标志）：format userdata + erase metadata/md_udc/cache。
-        // 也可 `wipe <partition>` 仅擦除/格式化指定分区（best-effort）。
-        "wipe" => match rest.first() {
-            Some(partition) => {
-                let target = resolve_partition(fb, partition, slot);
-                let start = Instant::now();
-                let p = Progress::spinner(&i18n::tr("erasing", &[&target]));
-                match fb.format_partition(&target, None, None) {
-                    Ok(()) => {
-                        p.finish();
-                        println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
-                        println!(
-                            "Finished. Total time: {:.3}s",
-                            start_total.elapsed().as_secs_f64()
-                        );
-                    }
-                    Err(e) => {
-                        p.finish();
-                        eprintln!("FAILED (remote: '{e}')");
-                        process::exit(1);
-                    }
-                }
-            }
-            None => do_wipe(fb, start_total)?,
-        },
-        // 读取分区内容到文件（upload/fetch 别名）。
         "upload" | "fetch" => {
             let partition = rest.first().ok_or_else(|| {
                 anyhow!(
@@ -1119,7 +1030,7 @@ fn dispatch(
             match fb.upload_to_file(&target, &mut f) {
                 Ok(size) => {
                     println!("Uploaded {target} ({size} bytes) to {out_file:?}");
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1132,22 +1043,6 @@ fn dispatch(
                 }
             }
         }
-        // wait-for-*：设备出现/状态等待已在 run() 的 connect 之前完成（无限等待）。
-        // 此处设备已连接，直接确认。
-        "wait-for-device"
-        | "wait-for-bootloader"
-        | "wait-for-fastboot"
-        | "wait-for-fastbootd"
-        | "wait-for-recovery" => {
-            let start = Instant::now();
-            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
-            println!(
-                "Finished. Total time: {:.3}s",
-                start_total.elapsed().as_secs_f64()
-            );
-        }
-        // wait-for-disconnect 已在 run() 中单独处理（等设备消失后返回），此处不可达。
-        "wait-for-disconnect" => {}
         // flashall：扫描镜像目录（-p 指定 / $ANDROID_PRODUCT_OUT / 当前目录），按官方顺序
         // 刷写全部镜像，结束后可选 reboot。
         "flashall" => {
@@ -1168,7 +1063,7 @@ fn dispatch(
             let start = Instant::now();
             match fb.run_cmd_check("wipe-super") {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1181,9 +1076,7 @@ fn dispatch(
                 }
             }
         }
-        // update ZIP：从 update.zip 刷整包。
-        // - 传统整包：按 zip 内 *.img 文件名映射分区逐个刷写；
-        // - A/B 整包：zip 内为 payload.bin，逐分区全量提取后刷写。
+        // update ZIP：与官方一致——按 zip 内 *.img 文件名映射分区逐个刷写。
         "update" => {
             let zip_path = rest.first().ok_or_else(|| {
                 anyhow!("{}", i18n::tr("missing_arg", &["update", i18n::t("n_zip")]))
@@ -1202,7 +1095,7 @@ fn dispatch(
             let start = Instant::now();
             match fb.update_super(&data) {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1224,7 +1117,7 @@ fn dispatch(
             match rest.first().map(|s| s.as_str()) {
                 Some("disable") => match fb.run_cmd_check("gsi:disable") {
                     Ok(()) => {
-                        println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                        println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                         println!(
                             "Finished. Total time: {:.3}s",
                             start_total.elapsed().as_secs_f64()
@@ -1238,7 +1131,7 @@ fn dispatch(
                 },
                 Some("wipe") => match fb.gsi_wipe() {
                     Ok(()) => {
-                        println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                        println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                         println!(
                             "Finished. Total time: {:.3}s",
                             start_total.elapsed().as_secs_f64()
@@ -1268,7 +1161,7 @@ fn dispatch(
                     );
                     match fb.run_cmd_check(&cmd) {
                         Ok(()) => {
-                            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                            println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                             println!(
                                 "Finished. Total time: {:.3}s",
                                 start_total.elapsed().as_secs_f64()
@@ -1290,7 +1183,7 @@ fn dispatch(
                     })?;
                     match fb.gsi(&data) {
                         Ok(()) => {
-                            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                            println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                             println!(
                                 "Finished. Total time: {:.3}s",
                                 start_total.elapsed().as_secs_f64()
@@ -1320,7 +1213,7 @@ fn dispatch(
             let start = Instant::now();
             match fb.snapshot_update(action) {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1352,7 +1245,7 @@ fn dispatch(
             let start = Instant::now();
             match fb.signature(&data) {
                 Ok(()) => {
-                    println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1407,7 +1300,7 @@ fn run_command(
             return Ok(CmdOutcome::Fail(Some(r.clone())));
         }
     }
-    println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+    println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
     println!(
         "Finished. Total time: {:.3}s",
         start_total.elapsed().as_secs_f64()
@@ -1422,7 +1315,7 @@ fn run_command(
 fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) -> Result<()> {
     let start_cmd = Instant::now();
     fb.send_only(dev_cmd)?;
-    println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+    println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
     println!(
         "Finished. Total time: {:.3}s",
         start_total.elapsed().as_secs_f64()
@@ -1555,35 +1448,43 @@ fn flash_data(
     data: &[u8],
     start_total: Instant,
 ) -> Result<()> {
-    // 总字节数：sparse 镜像用展开后的原始大小，原始镜像用文件长度；进度条据此显示百分比/速度。
-    let total = compute_flash_total(data);
-    let p = Progress::new(&i18n::tr("flashing_progress", &[partition]), total);
-    let start_cmd = Instant::now();
-    // 超大 sparse 分片时输出官方风格 "Sending sparse N/M (KB)" / "Writing '<part>'"
-    let mut piece_cb = |stage: usb::PieceStage, idx: usize, n: usize, data: usize| match stage {
+    // 与原版一致：标签对齐到第 51 列，随后打印 OKAY/FAILED。
+    let is_sparse = crate::fstoolkit::image::sparse::SparseImage::parse(data).is_ok();
+    let kb = data.len().div_ceil(1024);
+    if is_sparse {
+        step_label(&format!("Sending sparse '{partition}' (1/1) ({kb} KB)"));
+    } else {
+        step_label(&format!("Sending '{partition}' ({kb} KB)"));
+    }
+    let start_send = Instant::now();
+    let mut piece_start = Instant::now();
+    let mut piece_cb = |stage: usb::PieceStage, idx: usize, n: usize, piece: usize| match stage {
         usb::PieceStage::Sending => {
-            println!(
-                "Sending sparse '{partition}' {idx}/{n} ({} KB)",
-                data / 1024
-            );
+            // 多分片 sparse：每片单独一行，与官方 "Sending sparse 'x' i/n (KB)" 一致。
+            if n > 1 {
+                step_label(&format!(
+                    "Sending sparse '{partition}' {idx}/{n} ({} KB)",
+                    piece / 1024
+                ));
+                piece_start = Instant::now();
+            }
         }
         usb::PieceStage::Written => {
-            println!("Writing '{partition}' OKAY [{:7.3}s]", data as f64 / 1000.0);
+            if n > 1 {
+                step_okay(piece_start);
+            }
         }
     };
-    match fb.flash(partition, data, Some(p.counter()), Some(&mut piece_cb)) {
+    match fb.flash(partition, data, None, Some(&mut piece_cb)) {
         Ok(()) => {
-            p.finish();
-            println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
-            println!(
-                "Finished. Total time: {:.3}s",
-                start_total.elapsed().as_secs_f64()
-            );
+            step_okay(start_send);
+            step_label(&format!("Writing '{partition}'"));
+            step_okay(Instant::now());
+            finished(start_total);
             Ok(())
         }
         Err(e) => {
-            p.finish();
-            eprintln!("FAILED (remote: '{e}')");
+            step_failed(&format!("remote: '{e}'"));
             eprintln!("fastboot: error: Command failed");
             process::exit(1);
         }
@@ -1600,7 +1501,7 @@ fn compute_flash_total(image_data: &[u8]) -> u64 {
     }
 }
 
-/// `flashall`：扫描镜像目录（`-p` 指定 → `$ANDROID_PRODUCT_OUT` → 当前目录），
+/// `flashall`：扫描 `$ANDROID_PRODUCT_OUT`（未设置则当前目录），
 /// 按官方 fastboot 的刷写顺序（boot 关键分区 → OS 分区）刷写存在的镜像，
 /// 并执行 android-info.txt 的 product 检查、`--disable-verity/--disable-verification` 的
 /// vbmeta flags 修改、`-w` 的数据擦除。
@@ -1611,13 +1512,7 @@ fn do_flashall(
     opts: &DispatchOpts<'_>,
 ) -> Result<()> {
     // 1) 确定镜像目录
-    let dir = if let Some(p) = opts.product {
-        p.clone()
-    } else if let Ok(out) = std::env::var("ANDROID_PRODUCT_OUT") {
-        out
-    } else {
-        ".".to_string()
-    };
+    let dir = std::env::var("ANDROID_PRODUCT_OUT").unwrap_or_else(|_| ".".to_string());
     let dir = std::path::Path::new(&dir);
     if !dir.is_dir() {
         bail!("{}", i18n::tr("img_dir_missing", &[&format!("{dir:?}")]));
@@ -1715,7 +1610,7 @@ fn do_flashall(
         let start_cmd = Instant::now();
         match fb.update_super(&data) {
             Ok(()) => {
-                println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
                 println!(
                     "Finished. Total time: {:.3}s",
                     start_total.elapsed().as_secs_f64()
@@ -1753,40 +1648,14 @@ fn do_flashall(
     Ok(())
 }
 
-/// 刷写单个分区镜像（flashall 用），带进度条与 sparse 分片输出（官方风格），失败即退出码 1。
+/// 刷写单个分区镜像（flashall 用），输出与 `flash` 命令一致。
 fn flash_image(
     fb: &mut FastbootClient,
     partition: &str,
     data: &[u8],
     start_total: Instant,
 ) -> Result<()> {
-    let total = compute_flash_total(data);
-    let p = Progress::new(&i18n::tr("flashing_progress", &[partition]), total);
-    let start_cmd = Instant::now();
-    let mut piece_cb = |stage: usb::PieceStage, idx: usize, n: usize, d: usize| match stage {
-        usb::PieceStage::Sending => {
-            println!("Sending sparse '{partition}' {idx}/{n} ({} KB)", d / 1024);
-        }
-        usb::PieceStage::Written => {
-            println!("Writing '{partition}' OKAY [{:7.3}s]", d as f64 / 1000.0);
-        }
-    };
-    match fb.flash(partition, data, Some(p.counter()), Some(&mut piece_cb)) {
-        Ok(()) => {
-            p.finish();
-            println!("OKAY [{:6.3}s]", start_cmd.elapsed().as_secs_f64());
-            println!(
-                "Finished. Total time: {:.3}s",
-                start_total.elapsed().as_secs_f64()
-            );
-            Ok(())
-        }
-        Err(e) => {
-            p.finish();
-            eprintln!("FAILED (remote: '{e}')");
-            process::exit(1);
-        }
-    }
+    flash_data(fb, partition, data, start_total)
 }
 
 /// 解析镜像路径：优先 `<slot> 后缀`（如 boot_a.img），否则裸名（boot.img）。
@@ -1856,7 +1725,7 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
     let start = Instant::now();
     match fb.format_partition("userdata", None, None) {
         Ok(()) => {
-            println!("OKAY [{:6.3}s]", start.elapsed().as_secs_f64());
+            println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
             println!(
                 "Finished. Total time: {:.3}s",
                 start_total.elapsed().as_secs_f64()
@@ -1871,7 +1740,7 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
     // 2) erase metadata / md_udc / cache（擦除类但由 -w 自行汇总失败，不当场退出）
     for p in ["metadata", "md_udc", "cache"] {
         let start = Instant::now();
-        let sp = Progress::spinner(&i18n::tr("erasing", &[p]));
+        step_label(&i18n::tr("erasing", &[p]));
         match run_command(fb, &format!("erase:{p}"), start, start_total, false)? {
             CmdOutcome::Okay => {}
             // 分区不存在（如本机 MTK 设备无 cache 分区）时，与原生 fastboot 一致：
@@ -1887,7 +1756,6 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
                 failed = true;
             }
         }
-        sp.finish();
     }
 
     if failed {
@@ -2001,7 +1869,6 @@ fn list_devices(long: bool) -> Result<()> {
         devices = FastbootClient::enumerate()?;
     }
     if devices.is_empty() {
-        eprintln!("{}", i18n::t("no_device"));
         return Ok(());
     }
     for d in &devices {
@@ -2056,23 +1923,25 @@ fn wait_for_disconnect() {
 /// 连接 Fastboot 设备，支持按序列号筛选（Windows / WinUSB 后端）。
 /// 设备枚举/接口可能在重启或插拔瞬间暂时不可见，故整体重试数次以平滑抖动。
 fn connect_fastboot(serial: &Option<String>) -> Result<FastbootClient> {
-    let mut last_err = i18n::t("no_device_hint").to_string();
-    for attempt in 0..4 {
-        match try_connect_once(serial) {
-            Ok(c) => return Ok(c),
-            Err(e) => {
-                last_err = e.to_string();
-                // 多设备问题（需 -s 指定）重试无解，立即结束避免重复打印设备列表
-                if last_err == i18n::t("multiple_devices") {
-                    break;
-                }
-                if attempt + 1 < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+    // 与官方一致：设备未就绪时打印 `< waiting for any device >` 并持续等待，
+    // 期间不退出（Ctrl-C 中断）。多设备歧义等错误则立即返回。
+    match try_connect_once(serial) {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            let msg = e.to_string();
+            let waiting = msg.contains("no Fastboot device found") || msg.contains("not found");
+            if !waiting {
+                return Err(e);
+            }
+            eprintln!("{}", i18n::t("wait_device"));
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                if let Ok(c) = try_connect_once(serial) {
+                    return Ok(c);
                 }
             }
         }
     }
-    bail!("{last_err}")
 }
 
 /// 单次连接尝试：枚举 -> 按序列号筛选 -> 打开接口。
@@ -2260,40 +2129,6 @@ fn do_update(
         }
     }
 
-    // A/B 整包：payload.bin → 逐分区全量提取后刷写。
-    if zip.find("payload.bin").is_some() {
-        let pb = zip
-            .read(&mut mem, "payload.bin", true)
-            .map_err(|e| anyhow!("读取 payload.bin 失败: {e}"))?;
-        let mut pmem = MemImage::new(&pb);
-        let payload = crate::fstoolkit::image::payload::Payload::parse(&mut pmem)
-            .map_err(|e| anyhow!("解析 payload 失败: {e}"))?;
-        let names: Vec<String> = payload
-            .manifest
-            .partitions
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
-        for name in names {
-            let data = payload
-                .extract(&mut pmem, &name)
-                .map_err(|e| anyhow!("提取分区 {name} 失败: {e}"))?;
-            eprintln!(
-                "{}",
-                i18n::tr(
-                    "update_payload_flash",
-                    &[name.as_str(), &data.len().to_string()]
-                )
-            );
-            let target = resolve_partition(fb, &name, slot);
-            flash_data(fb, &target, &data, start_total)?;
-        }
-        if !opts.skip_reboot {
-            let _ = fb.send_only("reboot");
-        }
-        return Ok(());
-    }
-
     // 传统整包：按 *.img 文件名映射分区。
     let mut flashed = 0usize;
     let names: Vec<String> = zip.names().into_iter().map(str::to_string).collect();
@@ -2320,6 +2155,44 @@ fn do_update(
     Ok(())
 }
 
+/// `--version` 输出（对齐官方 `fastboot version X` + `Installed as <path>`）。
+fn print_version() {
+    println!("fastboot version {}", env!("CARGO_PKG_VERSION"));
+    if let Ok(exe) = std::env::current_exe() {
+        println!("Installed as {}", exe.display());
+    }
+}
+
+// ==================== 官方风格输出 ====================
+
+/// 官方 fastboot 把状态（OKAY/FAILED）对齐到第 51 列。
+const STATUS_COL: usize = 51;
+
+/// 打印左对齐标签（不换行），随后由 [`okay`]/[`failed`] 补齐状态。
+fn step_label(text: &str) {
+    use std::io::Write as _;
+    print!("{text:<STATUS_COL$}");
+    let _ = std::io::stdout().flush();
+}
+
+/// 打印 `OKAY [  x.xxxs]` 并换行。
+fn step_okay(start: Instant) {
+    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+}
+
+/// 打印 `FAILED (reason)` 并换行。
+fn step_failed(reason: &str) {
+    println!("FAILED ({reason})");
+}
+
+/// 打印 `Finished. Total time: x.xxxs`。
+fn finished(start_total: Instant) {
+    println!(
+        "Finished. Total time: {:.3}s",
+        start_total.elapsed().as_secs_f64()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2332,7 +2205,6 @@ mod tests {
         dtb: &'a Option<String>,
     ) -> DispatchOpts<'a> {
         DispatchOpts {
-            product: &None,
             cmdline,
             base,
             sparse_limit: &None,

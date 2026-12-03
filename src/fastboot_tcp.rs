@@ -75,10 +75,22 @@ impl TcpFastboot {
         stream
             .set_nodelay(true)
             .map_err(|e| Error::msg(format!("设置 TCP_NODELAY 失败: {e}")))?;
-        Ok(Self {
+        let mut me = Self {
             stream,
             pending: Vec::new(),
-        })
+        };
+        // 与官方一致：TCP/UDP fastboot 先交换 4 字节初始化消息 "FB01"。
+        me.send(b"FB01")?;
+        let mut hello = [0u8; 4];
+        me.stream
+            .read_exact(&mut hello)
+            .map_err(|e| Error::msg(format!("读取 TCP 初始化响应失败: {e}")))?;
+        if &hello != b"FB01" {
+            return Err(Error::msg(
+                "Unrecognized initialization message. Target may not support TCP fastboot",
+            ));
+        }
+        Ok(me)
     }
 
     /// 发送一段协议字节（命令或数据）。
@@ -169,6 +181,10 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut buf = [0u8; 4096];
+            // 0) FB01 初始化握手
+            let n = sock.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"FB01");
+            sock.write_all(b"FB01").unwrap();
             // 1) getvar:version
             let n = sock.read(&mut buf).unwrap();
             assert_eq!(&buf[..n], b"getvar:version");

@@ -37,7 +37,7 @@ incremental = true
 
 # 发布构建：编译最慢、调试全关、反逆向、性能最高、体积最小
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

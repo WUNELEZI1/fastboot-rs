@@ -8,7 +8,7 @@
 //!
 //! 分层：
 //! - [`api`]：**高层统一入口**（探测/读取/提取/改写/写回），其他项目首选。
-//! - [`error`] / [`io`] / [`traits`] / [`xattr`]：核心抽象（随机读 IO、统一读写擦 trait）。
+//! - [`error`] / [`io`] / [`traits`]：核心抽象（随机读 IO、读写擦 trait）。
 //! - [`image`]：镜像层（sparse / gpt / super lp_metadata / bootimg / vendor_boot / payload）。
 //! - [`fs`]：文件系统层（ext4 / f2fs / erofs）。
 //! - [`compress`]：自研压缩（lz4 / DEFLATE / gzip / bzip2 / xz / zstd / xxhash；lz4 与 gzip 含压缩写侧）。
@@ -22,19 +22,15 @@
 #![allow(unused_imports, dead_code)]
 #![allow(clippy::chunks_exact_to_as_chunks, clippy::collapsible_if)]
 
-pub mod api;
 pub mod error;
 pub mod io;
 pub mod traits;
-pub mod xattr;
 
 pub mod archive;
 pub mod compress;
-pub mod crypto;
 pub mod fs;
 pub mod image;
 
-pub use api::{AttrPatch, FsImage, FsKind, Overlay};
 pub use error::{Error, Result};
 pub use io::{FileImage, MemImage, RandomRead};
 pub use traits::{Content, Entry, EntryKind, FsEraser, FsReader, FsWriter, Node};

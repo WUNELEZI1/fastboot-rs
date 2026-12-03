@@ -12,6 +12,11 @@ srv.bind(("127.0.0.1", port)); srv.listen(1)
 print(f"LISTEN {port}", flush=True)
 conn, _ = srv.accept()
 conn.settimeout(10)
+# TCP fastboot 初始化握手
+hello = conn.recv(4)
+if hello == b"FB01":
+    conn.sendall(b"FB01")
+    print("HANDSHAKE FB01", flush=True)
 
 def recv_cmd():
     data = conn.recv(4096)
@@ -34,7 +39,7 @@ while expect <= 0 or i < expect:
         break
     if not cmd:
         break
-    text = cmd.decode("ascii", "replace")
+    text = cmd.decode("ascii", "replace").lstrip("\x00 ")
     print(f"CMD {text}", flush=True)
     if text.startswith("getvar:max-download-size"):
         conn.sendall(b"OKAY01000000\0")          # 16 MiB
