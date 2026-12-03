@@ -370,8 +370,6 @@ impl FastbootClient {
         }
     }
 
-    /// 主动关闭 USB 连接（libusb 通过释放接口实现）。
-
     /// 获取单个变量（优先 OKAY 数据，其次 INFO 文本）。
     pub fn get_var(&mut self, name: &str) -> Result<String> {
         let lines = self.command(&format!("getvar:{name}"))?;
