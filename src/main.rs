@@ -560,9 +560,29 @@ fn dispatch(
             } else {
                 format!("getvar:{name}")
             };
-            let start = Instant::now();
-            // getvar 是查询命令：设备返回 FAIL 也是"回答了"，不当作崩溃
-            run_command(fb, &fast, start, start_total, false)?;
+            // getvar 是查询命令：设备返回 FAIL 也是"回答了"，不当作崩溃。
+            // 官方 fastboot 会把 OKAY 携带的数据打印成 "<name>: <value>"；
+            // 这里不能用 run_command（它忽略 Okay 数据），必须单独渲染。
+            let lines = fb.command(&fast)?;
+            let label = format!("getvar:{name}");
+            let fail = lines.iter().find_map(|l| match l {
+                ResponseLine::Fail(r) => Some(r.clone()),
+                _ => None,
+            });
+            if let Some(r) = fail {
+                // 官方 FAILED 时把标签左对齐到 51 列（见 main.rs 其它 FAILED 路径）
+                println!("{:<50} FAILED (remote: '{r}')", label);
+            } else {
+                for l in &lines {
+                    match l {
+                        ResponseLine::Info(t) => println!("(bootloader) {t}"),
+                        ResponseLine::Text(t) => println!("{t}"),
+                        ResponseLine::Okay(d) if !d.is_empty() => println!("{name}: {d}"),
+                        _ => {}
+                    }
+                }
+            }
+            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
         }
         "erase" => {
             let partition = rest.first().ok_or_else(|| {
