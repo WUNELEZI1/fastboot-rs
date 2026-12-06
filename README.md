@@ -139,4 +139,4 @@ python3 tests/parity/parity.py \
 
 ## License
 
-见 `LICENSE`。
+MIT License. 见 `LICENSE`。

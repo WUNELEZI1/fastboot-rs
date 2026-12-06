@@ -2,6 +2,7 @@
 name = "fastboot-rs"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 # 零第三方依赖：Windows 系统调用由 src/winapi.rs 自行声明（extern "system"），
