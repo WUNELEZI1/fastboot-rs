@@ -1,0 +1,90 @@
+# fastboot 真实固件对照测试（2026-12-06）
+
+## 1. 为什么标准模拟器不行
+
+先尝试用 Android 11 模拟器（`adb reboot bootloader`）作为 fastboot 设备：
+
+```
+fastboot devices        # 空
+adb devices -l          # emulator-5554 offline
+```
+
+标准 Android 模拟器**不暴露 fastboot 通道**——bootloader 模式只是画面，没有
+USB fastboot 接口，也没有 TCP fastboot 监听。所以无法直接用它测 fastboot。
+
+二进制里只有一个 `fastboot.forceColdBoot` 快照属性，没有 fastboot 协议实现。
+
+## 2. 方案：QEMU + 真实 U-Boot 固件
+
+既然要“直接跑一个固件”，改用 **QEMU 跑真实 U-Boot 固件**，而不是模拟 fastboot 服务端。
+
+| 项 | 值 |
+| --- | --- |
+| 固件 | U-Boot 2027.01-rc3（源码编译，qemu-x86_64_defconfig + fastboot TCP） |
+| 编译选项 | `CONFIG_CMD_FASTBOOT` `CONFIG_TCP_FUNCTION_FASTBOOT` `CONFIG_PROT_TCP` `CONFIG_E1000` `CONFIG_NET_LEGACY` |
+| 下载缓冲 | `CONFIG_FASTBOOT_BUF_ADDR=0x10000000` `CONFIG_FASTBOOT_BUF_SIZE=0x08000000`（128 MiB） |
+| 运行 | `qemu-system-x86_64 -bios u-boot.rom -m 256 -nographic -netdev user,hostfwd=tcp::15554-:5554 -device e1000` |
+| 进入模式 | U-Boot shell 执行 `fastboot tcp`（需先 `setenv ipaddr/netmask/serverip`） |
+| 对照 | 官方 `fastboot -s tcp:127.0.0.1:15554` vs `fastboot-rs -s tcp:127.0.0.1:15554` |
+
+关键发现：U-Boot 的 TCP fastboot **不发 AOSP 的 FB01 初始化握手**，但官方 fastboot
+仍可直接通信；fastboot-rs 的 TCP 实现也兼容。
+
+## 3. 对照结果
+
+脚本：`tests/parity/firmware_parity.py`（归一化时间字段后逐字节比对）。
+
+| 命令 | 官方 | fastboot-rs | 一致 |
+| --- | --- | --- | --- |
+| `getvar version` | `version: 0.4` | 同 | ✓ |
+| `getvar product` | `product: qemu-x86` | 同 | ✓ |
+| `getvar serialno` | `FAILED (remote: 'Value not set')` | 同 | ✓ |
+| `getvar max-download-size` | `0x08000000` | 同 | ✓ |
+| `getvar board` | `FAILED (Variable not implemented)` | 同 | ✓ |
+| `getvar locked` | `FAILED (Variable not implemented)` | 同 | ✓ |
+| `reboot-bootloader` | `FAILED (Cannot set reboot flag)` + error | `OKAY` 后退出 | ✗（见下） |
+
+**6/7 一致**。
+
+## 4. 发现并修复的真实缺陷（commit `9b397fd`）
+
+### 4.1 getvar 不打印返回值
+
+原 `run_command` 只渲染 `Info` / `Text` / `Fail`，把携带 getvar 值的
+`ResponseLine::Okay(data)` 直接忽略，导致 `getvar version` 只输出 `OKAY` 而不输出
+`version: 0.4`——这在真实设备上会**完全拿不到变量值**。
+
+- 修复：getvar 分支单独渲染 `Okay(d)` 为 `<name>: <value>`，不打印多余的 OKAY 行。
+- FAIL 路径对齐官方：标签左对齐到 50 字符 + 空格 + `FAILED (remote: '...')`，
+  使 `FAILED` 落在第 52 列（逐字节验证一致）。
+
+这个 bug 之前的假服务端 parity 测试没发现，因为假服务端用 `INFO` 而非 OKAY data
+返回变量值；**真实固件才暴露出来**——这正是做真实固件测试的价值。
+
+### 4.2 已知差异（未修，设计取舍）
+
+`reboot-bootloader`：U-Boot 会回 `FAILED (Cannot set reboot flag)`，官方读响应并报错；
+fastboot-rs 的 `send_no_resp` 刻意不读响应（真机 reboot 后连接会断开，等响应必然超时）。
+这是为真实设备 reboot 语义做的取舍，不为一个会回 FAILED 的固件改通用逻辑。
+
+## 5. 复现方式
+
+```bash
+# 1. 编译带 fastboot TCP 的 U-Boot（见 /tmp/fw/u-boot/configs/qemu-x86_64_fastboot_defconfig）
+cd /tmp/fw/u-boot && make -s qemu-x86_64_fastboot_defconfig && make -s -j4
+
+# 2. 启动固件并进入 fastboot tcp（ipaddr/netmask/serverip 需设置）
+cd /tmp/fw && python3 drive_uboot.py      # 常驻，hostfwd 15554 -> guest 5554
+
+# 3. 对照
+cd /workspace/fastboot-rs
+python3 tests/parity/firmware_parity.py
+```
+
+## 6. 结论
+
+- 标准 Android 模拟器无法测 fastboot；**QEMU + 真实 U-Boot 固件**是可行的真实固件路径。
+- 真实固件测试发现了一个假服务端测不出的 getvar 渲染 bug，已修复并对齐。
+- 若需更完整的刷写测试（flash/erase/boot 的真实分区写入），可继续用这个固件配合
+  U-Boot 的 MMC/nand 模拟；当前固件无块设备，flash 命令会返回环境变量未设置，
+  但该路径的协议字节已在既有 parity 测试中覆盖。
