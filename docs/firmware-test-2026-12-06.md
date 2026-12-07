@@ -81,10 +81,41 @@ cd /workspace/fastboot-rs
 python3 tests/parity/firmware_parity.py
 ```
 
-## 6. 结论
+## 6. 扩展对照（2026-12-07）
+
+在同一真实固件上扩大 getvar 覆盖，逐字节对照（归一化耗时字段）：
+
+| 命令 | 官方 | fastboot-rs | 一致 |
+| --- | --- | --- | --- |
+| `getvar version` | `version: 0.4` | 同 | ✓ |
+| `getvar product` | `product: qemu-x86` | 同 | ✓ |
+| `getvar max-download-size` | `0x08000000` | 同 | ✓ |
+| `getvar serialno` | `FAILED (remote: 'Value not set')` | 同 | ✓ |
+| `getvar board` | `FAILED (Variable not implemented)` | 同 | ✓ |
+| `getvar locked` | 同左 | 同 | ✓ |
+| `getvar unlocked` | 同左 | 同 | ✓ |
+| `getvar secure` | 同左 | 同 | ✓ |
+| `getvar is-logical:system` | 同左 | 同 | ✓ |
+
+**9/9 一致**，成功值与 FAIL 路径的对齐（含 52 列定位）在多次重跑后稳定。
+
+其他命令的观察：
+
+- `oem run` / `oem <未知>`：两端都返回 `FAILED (remote: 'unrecognized command')`，一致。
+- `getvar all`：U-Boot 返回非标准的 `MORE` 状态码。**官方 fastboot 同样报
+  `FAILED (Device sent unknown status code: MORE)`**——这不是 fastboot-rs 的缺口，
+  而是该 U-Boot 的 `getvar all` 实现不合 AOSP 规范。两端仅文案不同
+  （ours: `未知响应类型: MORE`），行为等价。
+- `flash <分区>`：官方走 `fetch super` 探测分区；fastboot-rs 走标准 `download` + `flash`。
+  该固件无块设备后端，`flash` 会使 U-Boot 复位（连接被重置），属固件环境限制，
+  非协议实现差异。数据下载阶段的字节级正确性由既有假服务端 parity 测试覆盖。
+- 连接失败文案：官方 `Failed to connect to ...: Connection refused`，ours 为中文
+  `连接 ... 失败`；仅 i18n 差异，退出码一致。
+
+## 7. 结论
 
 - 标准 Android 模拟器无法测 fastboot；**QEMU + 真实 U-Boot 固件**是可行的真实固件路径。
-- 真实固件测试发现了一个假服务端测不出的 getvar 渲染 bug，已修复并对齐。
-- 若需更完整的刷写测试（flash/erase/boot 的真实分区写入），可继续用这个固件配合
-  U-Boot 的 MMC/nand 模拟；当前固件无块设备，flash 命令会返回环境变量未设置，
-  但该路径的协议字节已在既有 parity 测试中覆盖。
+- 真实固件测试发现了一个假服务端测不出的 getvar 渲染 bug，已修复并对齐（9/9 稳定）。
+- 本次扩展未发现新的功能缺陷；剩余差异均为固件限制或 i18n 文案，不影响协议正确性。
+- 若需更完整的刷写测试（flash/erase/boot 的真实分区写入），需给 U-Boot 配 MMC/nand
+  模拟块设备；当前固件的无盘环境无法承载真实刷写。
