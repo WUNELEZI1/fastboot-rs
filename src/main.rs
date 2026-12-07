@@ -582,7 +582,10 @@ fn dispatch(
                     }
                 }
             }
-            println!("Finished. Total time: {:.3}s", start_total.elapsed().as_secs_f64());
+            println!(
+                "Finished. Total time: {:.3}s",
+                start_total.elapsed().as_secs_f64()
+            );
         }
         "erase" => {
             let partition = rest.first().ok_or_else(|| {
@@ -2215,7 +2218,10 @@ mod tests {
     #[test]
     fn fail_text_matches_aosp_wrapper_rules() {
         // Device FAIL gets remote: wrapper; local protocol errors do not.
-        assert_eq!(fail_text("Value not set"), "FAILED (remote: 'Value not set')");
+        assert_eq!(
+            fail_text("Value not set"),
+            "FAILED (remote: 'Value not set')"
+        );
         assert_eq!(
             fail_text("Device sent unknown status code: MORE"),
             "FAILED (Device sent unknown status code: MORE)"
