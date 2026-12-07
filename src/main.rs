@@ -571,7 +571,7 @@ fn dispatch(
             });
             if let Some(r) = fail {
                 // 官方 FAILED 时把标签左对齐到 51 列（见 main.rs 其它 FAILED 路径）
-                println!("{:<50} FAILED (remote: '{r}')", label);
+                println!("{:<50} {}", label, fail_text(&r));
             } else {
                 for l in &lines {
                     match l {
@@ -692,7 +692,7 @@ fn dispatch(
                 .as_deref()
                 .or_else(|| rest.get(1).map(|s| s.as_str()));
             let size_override = match inline_size.as_deref() {
-                Some(v) => Some(parse_size_arg(v)?),
+                Some(v) => Some(parse_size(v)?),
                 None => None,
             };
             if let Some(f) = opts.fs_options.as_deref() {
@@ -1327,7 +1327,7 @@ fn run_command(
     }
     for l in &lines {
         if let ResponseLine::Fail(r) = l {
-            eprintln!("FAILED (remote: '{r}')");
+            eprintln!("{}", fail_text(r));
             if hard_fail {
                 eprintln!("fastboot: error: Command failed");
                 process::exit(1);
@@ -1816,14 +1816,24 @@ fn reboot_cmd(mode: &str) -> String {
 }
 
 /// 解析分区大小字符串（支持十六进制 0x… 或十进制）。
+/// Parse a size string: decimal or `0x` hex, optional `K`/`M`/`G` suffix
+/// (case-insensitive, binary multiples). Shared by CLI args and transport
+/// `getvar` values so both interpret `max-download-size` identically.
 fn parse_size(s: &str) -> Result<u64> {
-    let s = s.trim();
-    let v = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
-    } else {
-        s.parse::<u64>()
+    let t = s.trim();
+    let (num, mul): (&str, u64) = match t.chars().last() {
+        Some('k') | Some('K') => (&t[..t.len() - 1], 1024),
+        Some('m') | Some('M') => (&t[..t.len() - 1], 1024 * 1024),
+        Some('g') | Some('G') => (&t[..t.len() - 1], 1024 * 1024 * 1024),
+        _ => (t, 1),
     };
-    v.map_err(|_| anyhow!("{}", i18n::tr("size_not_number", &[s])))
+    let v = if let Some(h) = num.strip_prefix("0x").or_else(|| num.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16)
+    } else {
+        num.parse::<u64>()
+    };
+    v.map(|v| v.saturating_mul(mul))
+        .map_err(|_| anyhow!("{}", i18n::tr("size_not_number", &[s])))
 }
 
 /// 列出已连接设备，格式与原生 fastboot 一致：<serial>\t<state>。
@@ -1946,23 +1956,6 @@ fn try_connect_once(serial: &Option<String>) -> Result<FastbootClient> {
 // ==================== 官方选项/命令辅助 ====================
 
 /// 解析大小：十进制或 0x 十六进制，支持 K/M/G 后缀（官方 -S/--page-size/--dtb-offset 语义）。
-fn parse_size_arg(s: &str) -> Result<u64> {
-    let t = s.trim();
-    let (num, mul): (&str, u64) = match t.chars().last() {
-        Some('k') | Some('K') => (&t[..t.len() - 1], 1024),
-        Some('m') | Some('M') => (&t[..t.len() - 1], 1024 * 1024),
-        Some('g') | Some('G') => (&t[..t.len() - 1], 1024 * 1024 * 1024),
-        _ => (t, 1),
-    };
-    let v = if let Some(h) = num.strip_prefix("0x").or_else(|| num.strip_prefix("0X")) {
-        u64::from_str_radix(h, 16)
-    } else {
-        num.parse::<u64>()
-    };
-    v.map(|v| v.saturating_mul(mul))
-        .map_err(|_| anyhow!("{}", i18n::tr("size_not_number", &[s])))
-}
-
 /// 解析 `--os-version A[.B[.C]]` 为 boot header 的 os_version 字段（a<<14 | b<<7 | c）。
 fn parse_os_version_field(v: Option<&str>) -> Result<u32> {
     let Some(v) = v else { return Ok(0) };
@@ -2001,23 +1994,23 @@ fn build_boot_image(
 
     let version = match opts.header_version.as_deref() {
         Some(v) => {
-            let n = parse_size_arg(v)?;
+            let n = parse_size(v)?;
             Version::from_u32(n as u32)
                 .map_err(|e| anyhow!("不支持的 --header-version: {v} ({e})"))?
         }
         None => Version::V0,
     };
     let page_size = match opts.page_size.as_deref() {
-        Some(v) => parse_size_arg(v)? as u32,
+        Some(v) => parse_size(v)? as u32,
         None => 2048,
     };
     let base = match opts.base.as_deref() {
-        Some(v) => parse_size_arg(v)?,
+        Some(v) => parse_size(v)?,
         None => 0x1000_0000,
     };
     let off = |v: &Option<String>, d: u64| -> Result<u64> {
         match v.as_deref() {
-            Some(s) => parse_size_arg(s),
+            Some(s) => parse_size(s),
             None => Ok(d),
         }
     };
@@ -2154,6 +2147,17 @@ fn step_failed(reason: &str) {
     println!("FAILED ({reason})");
 }
 
+/// 渲染一条 FAIL 的原因，对齐 AOSP fastboot：
+/// 设备真正回的 FAIL 是 `FAILED (remote: '<reason>')`；而本地协议错误（如
+/// 未知状态码 `Device sent unknown status code: MORE`）没有 `remote:` 包装。
+fn fail_text(reason: &str) -> String {
+    if reason.starts_with("Device sent unknown status code:") {
+        format!("FAILED ({reason})")
+    } else {
+        format!("FAILED (remote: '{reason}')")
+    }
+}
+
 /// 打印 `Finished. Total time: x.xxxs`。
 fn finished(start_total: Instant) {
     println!(
@@ -2200,12 +2204,22 @@ mod tests {
 
     #[test]
     fn parse_size_supports_suffix_and_hex() {
-        assert_eq!(parse_size_arg("4096").unwrap(), 4096);
-        assert_eq!(parse_size_arg("100M").unwrap(), 100 * 1024 * 1024);
-        assert_eq!(parse_size_arg("8K").unwrap(), 8192);
-        assert_eq!(parse_size_arg("1G").unwrap(), 1024 * 1024 * 1024);
-        assert_eq!(parse_size_arg("0x10000000").unwrap(), 0x1000_0000);
-        assert!(parse_size_arg("abc").is_err());
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("100M").unwrap(), 100 * 1024 * 1024);
+        assert_eq!(parse_size("8K").unwrap(), 8192);
+        assert_eq!(parse_size("1G").unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(parse_size("0x10000000").unwrap(), 0x1000_0000);
+        assert!(parse_size("abc").is_err());
+    }
+
+    #[test]
+    fn fail_text_matches_aosp_wrapper_rules() {
+        // Device FAIL gets remote: wrapper; local protocol errors do not.
+        assert_eq!(fail_text("Value not set"), "FAILED (remote: 'Value not set')");
+        assert_eq!(
+            fail_text("Device sent unknown status code: MORE"),
+            "FAILED (Device sent unknown status code: MORE)"
+        );
     }
 
     #[test]
