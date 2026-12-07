@@ -315,7 +315,13 @@ impl FastbootClient {
                     .map_err(|_| anyhow!("DATA 响应长度解析失败: {data}"))?;
                 Ok(FastbootResponse::Data(size))
             }
-            _ => bail!("未知响应类型: {status}"),
+            // AOSP fastboot treats an unrecognised status word as a FAILED
+            // response with this exact reason (e.g. U-Boot `getvar all`
+            // returning MORE). Rendering it as Fail makes every caller show
+            // the official `FAILED (Device sent unknown status code: X)` line.
+            _ => Ok(FastbootResponse::Fail(format!(
+                "Device sent unknown status code: {status}"
+            ))),
         }
     }
 
@@ -488,13 +494,13 @@ impl FastbootClient {
             return Ok(());
         }
         let cur = match self.get_var(&format!("partition-size:{partition}")) {
-            Ok(v) => Self::parse_size(&v).unwrap_or(0),
+            Ok(v) => crate::parse_size(&v).unwrap_or(0),
             Err(_) => return Ok(()),
         };
         if cur > 0 && need > cur {
             let aligned = match self.get_var("erase-block-size") {
                 Ok(v) => {
-                    let eb = Self::parse_size(&v).unwrap_or(1);
+                    let eb = crate::parse_size(&v).unwrap_or(1);
                     if eb > 1 { need.div_ceil(eb) * eb } else { need }
                 }
                 Err(_) => need,
@@ -600,7 +606,7 @@ impl FastbootClient {
     pub fn create_logical_partition(&mut self, partition: &str, size: u64) -> Result<()> {
         let aligned = match self.get_var("erase-block-size") {
             Ok(s) => {
-                let eb = Self::parse_size(&s).unwrap_or(1);
+                let eb = crate::parse_size(&s).unwrap_or(1);
                 if eb > 1 { size.div_ceil(eb) * eb } else { size }
             }
             Err(_) => size,
@@ -738,8 +744,8 @@ impl FastbootClient {
             return data;
         }
         let part_size = match self.get_var(&format!("partition-size:{partition}")) {
-            Ok(s) => match Self::parse_size(&s) {
-                Some(v) if v > 0 => v,
+            Ok(s) => match crate::parse_size(&s) {
+                Ok(v) if v > 0 => v,
                 _ => return data,
             },
             Err(_) => return data,
@@ -885,7 +891,7 @@ impl FastbootClient {
             return v;
         }
         let v = match self.get_var("max-download-size") {
-            Ok(s) => Self::parse_size(&s).unwrap_or(0) as u32,
+            Ok(s) => crate::parse_size(&s).unwrap_or(0) as u32,
             Err(_) => 0,
         };
         self.max_download = Some(v);
@@ -906,15 +912,6 @@ impl FastbootClient {
 
     fn max_download_size(&mut self) -> u32 {
         self.query_max_download()
-    }
-
-    fn parse_size(s: &str) -> Option<u64> {
-        let s = s.trim();
-        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            u64::from_str_radix(hex, 16).ok()
-        } else {
-            s.parse::<u64>().ok()
-        }
     }
 
     fn start_download(
