@@ -104,8 +104,11 @@ python3 tests/parity/firmware_parity.py
 - `oem run` / `oem <未知>`：两端都返回 `FAILED (remote: 'unrecognized command')`，一致。
 - `getvar all`：U-Boot 返回非标准的 `MORE` 状态码。**官方 fastboot 同样报
   `FAILED (Device sent unknown status code: MORE)`**——这不是 fastboot-rs 的缺口，
-  而是该 U-Boot 的 `getvar all` 实现不合 AOSP 规范。两端仅文案不同
-  （ours: `未知响应类型: MORE`），行为等价。
+  而是该 U-Boot 的 `getvar all` 实现不合 AOSP 规范。
+  **2026-12-07 修复文案差异**：未知状态码现在按 AOSP 语义当作"本地协议错误"，
+  渲染为 `FAILED (Device sent unknown status code: MORE)`（无 `remote:` 包装），
+  与官方逐字节一致；设备真实 FAIL 仍渲染 `FAILED (remote: '...')`。`fail_text()`
+  单测锁定两种包装规则。
 - `flash <分区>`：官方走 `fetch super` 探测分区；fastboot-rs 走标准 `download` + `flash`。
   该固件无块设备后端，`flash` 会使 U-Boot 复位（连接被重置），属固件环境限制，
   非协议实现差异。数据下载阶段的字节级正确性由既有假服务端 parity 测试覆盖。
