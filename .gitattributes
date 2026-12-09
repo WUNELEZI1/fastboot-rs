@@ -1,0 +1,18 @@
+# 文本文件统一以 LF 落盘与入库，避免 Windows 上 core.autocrlf=true
+# 把 LF 转成 CRLF，导致 shell 脚本在 Linux/wine 下无法执行、
+# 且与归档包 SHA256SUMS 不一致。
+* text=auto eol=lf
+
+# 二进制与数据文件禁止转换。
+*.blb -text
+*.png -text
+*.jpg -text
+*.gz -text
+*.zip -text
+*.exe -text
+*.dll -text
+
+# Windows 批处理脚本保留 CRLF。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
