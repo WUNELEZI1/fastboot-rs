@@ -1,8 +1,8 @@
-//! 零依赖错误层：携带上下文字符串 + 可选 OS 错误码，供上层做结构化判断。
+//! Dependency-free error layer: context string plus an optional OS error code for structured handling.
 
 use std::fmt;
 
-/// 统一错误类型。零第三方依赖，替代 anyhow。
+/// Unified error type. Zero third-party deps; replaces anyhow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     msg: String,
@@ -12,7 +12,7 @@ pub struct Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    /// 由消息构造。
+    /// Build from a message.
     pub fn msg(s: impl Into<String>) -> Self {
         Error {
             msg: s.into(),
@@ -20,7 +20,7 @@ impl Error {
         }
     }
 
-    /// 由消息 + OS 错误码构造（结构化，避免字符串匹配）。
+    /// Build from a message plus an OS error code (structured, avoiding string matching).
     pub fn os(s: impl Into<String>, code: u32) -> Self {
         Error {
             msg: s.into(),
@@ -28,17 +28,17 @@ impl Error {
         }
     }
 
-    /// 取 OS 错误码。
+    /// The OS error code.
     pub fn os_code(&self) -> Option<u32> {
         self.os_code
     }
 
-    /// 取消息文本。
+    /// The message text.
     pub fn message(&self) -> &str {
         &self.msg
     }
 
-    /// 附加上下文前缀。
+    /// Prepend a context prefix.
     pub fn context(mut self, ctx: impl AsRef<str>) -> Self {
         self.msg = format!("{}: {}", ctx.as_ref(), self.msg);
         self

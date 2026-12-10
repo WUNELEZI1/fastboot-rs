@@ -1,24 +1,24 @@
-//! # fstoolkit（内嵌自研实现）
+//! # fstoolkit (embedded, self-contained)
 //!
-//! 零第三方依赖、全部自研的 Android 文件系统 / 镜像读写擦工具链。
-//! 目标平台 Windows x86_64、nightly + edition 2024；亦可 host 侧跑回归测试。
+//! A dependency-free, self-contained Android filesystem / image read-write-erase toolkit.
+//! Targets Windows x86_64, nightly + edition 2024; also runs host-side regression tests.
 //!
-//! 定位：本仓库内嵌的文件系统/镜像处理实现（源码吸收自 fs_toolkit-rs，MIT，作者 WUNELEZI1），
-//! 使 fastboot-rs 在文件系统处理上完全自研、不依赖外部 crate。
+//! Scope: the filesystem/image implementation embedded here (absorbed from fs_toolkit-rs, MIT, by WUNELEZI1),
+//! keeping fastboot-rs fully self-contained with no external crates for filesystem work.
 //!
-//! 分层：
-//! - [`api`]：**高层统一入口**（探测/读取/提取/改写/写回），其他项目首选。
-//! - [`error`] / [`io`] / [`traits`]：核心抽象（随机读 IO、读写擦 trait）。
-//! - [`image`]：镜像层（sparse / gpt / super lp_metadata / bootimg / vendor_boot / payload）。
-//! - [`fs`]：文件系统层（ext4 / f2fs / erofs）。
-//! - [`compress`]：自研压缩（lz4 / DEFLATE / gzip / bzip2 / xz / zstd / xxhash；lz4 与 gzip 含压缩写侧）。
-//! - [`archive`]：归档层（cpio newc，boot ramdisk 解析/改写；zip 读取）。
+//! Layers:
+//! - [`api`]: **high-level entry point** (probe/read/extract/rewrite/write-back); preferred by other projects.
+//! - [`error`] / [`io`] / [`traits`]: core abstractions (random-access IO, read/write/erase traits).
+//! - [`image`]: image layer (sparse / gpt / super lp_metadata / bootimg / vendor_boot / payload).
+//! - [`fs`]: filesystem layer (ext4 / f2fs / erofs).
+//! - [`compress`]: self-contained compression (lz4 / DEFLATE / gzip / bzip2 / xz / zstd / xxhash; lz4 and gzip include the encoder).
+//! - [`archive`]: archive layer (cpio newc for boot ramdisk parsing/rewriting; zip reading).
 
-// 内嵌库模块（源码吸收自 fs_toolkit-rs，MIT）。
-// - 完整保留上游公共 API 面（含当前 CLI 未使用的构建块）；
-// - 保留上游既有写法，不做纯风格性改写，便于后续与上游同步：
-//   `chunks_exact(N)` 的常量分块是明确意图，`collapsible_if` 的多层条件
-//   在有注释分隔时更易读。
+// Embedded library modules (absorbed from fs_toolkit-rs, MIT).
+// - Keep the full upstream public API surface (including building blocks the CLI does not use yet);
+// - Keep upstream idioms without stylistic rewrites, easing future sync:
+//   constant-sized `chunks_exact(N)` is intentional, and nested `collapsible_if` conditions
+//   read better when separated by comments.
 #![allow(unused_imports, dead_code)]
 #![allow(clippy::chunks_exact_to_as_chunks, clippy::collapsible_if)]
 

@@ -1,4 +1,4 @@
-//! 归档层：ZIP（OTA update.zip 容器）。
+//! Archive layer: ZIP (the OTA update.zip container).
 
 pub mod zip;
 

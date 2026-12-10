@@ -1,11 +1,11 @@
-//! **开发期编译桩（非支持平台）**。
+//! **Development-only compile stub (unsupported platforms).**
 //!
-//! fastboot-rs 的正式支持平台只有 Windows（32/64 位），真实 USB 后端见 [`crate::usb`]。
-//! 本模块仅在非 Windows 开发机（如 CI 的 Linux runner）上提供与 `usb` 同名的空实现，
-//! 目的是让**纯逻辑单元测试**（sparse 编解码、镜像解析、i18n、CLI 参数解析等）能够
-//! 编译并运行。任何设备操作都会返回明确错误，不存在真实通信能力。
+//! fastboot-rs officially supports Windows only (32/64-bit); the real USB backend is [`crate::usb`].
+//! This module provides an empty `usb`-named implementation on non-Windows development machines
+//! (e.g. Linux CI runners) so **pure-logic unit tests** (sparse codec, image parsing, i18n,
+//! CLI parsing) compile and run. Every device operation returns an explicit error; no real I/O exists.
 //!
-//! 这不构成跨平台支持：发布产物与功能承诺仍仅限 Windows。
+//! This is not cross-platform support: released artifacts and feature promises remain Windows-only.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,7 +23,9 @@ pub fn is_debug() -> bool {
 }
 
 fn unsupported() -> Error {
-    Error::msg("fastboot-rs 仅支持 Windows；当前平台为开发期编译桩，无设备能力")
+    Error::msg(
+        "fastboot-rs supports Windows only; this is a development stub without device support",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-//! 设备枚举：SetupAPI 枚举 Fastboot 接口，并读取序列号（USB 描述符 → 设备树 → 协议层三级回退）。
+//! Device enumeration: SetupAPI lists Fastboot interfaces and reads serials (descriptor -> device tree -> protocol fallback).
 
 use crate::winapi::{
     CM_Get_DevNode_PropertyW, CM_Get_Parent, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, FALSE, GUID,
@@ -10,26 +10,26 @@ use crate::winapi::{
 use crate::usb::transport::{is_fastboot_interface, read_serial_via_fastboot, read_serial_via_hub};
 use crate::usb::{DEVINST, DEVPKEY_SERIAL, FASTBOOT_ENUM_GUIDS, FASTBOOT_VIDS};
 
-/// 枚举到的 Fastboot 设备信息。
+/// Enumerated Fastboot device information.
 #[derive(Debug, Clone)]
 pub struct WinUsbDeviceInfo {
     pub vendor_id: u16,
     pub product_id: u16,
     pub serial_number: Option<String>,
-    /// 设备接口路径（用于 CreateFile / 打开管道）
+    /// Device interface path (for CreateFile / opening pipes)
     pub(crate) device_name: String,
-    /// 设备节点实例（用于查询父 hub 端点）
+    /// Device node instance (for querying parent hub endpoints)
     pub(crate) devinst: DEVINST,
-    /// Fastboot 接口编号
+    /// Fastboot interface number
     pub(crate) interface_number: u8,
 }
 
-/// 从设备接口路径中解析 VID/PID（路径形如 `\\?\usb#vid_18d1&pid_d00d#...`）。
+/// Parse VID/PID from an interface path (e.g. `\\?\usb#vid_18d1&pid_d00d#...`).
 pub(crate) fn parse_vid_pid(path: &str) -> Option<(u16, u16)> {
     let lower = path.to_ascii_lowercase();
     let vid = u16::from_str_radix(lower.split("vid_").nth(1)?.get(..4)?, 16).ok()?;
-    // 部分设备的接口路径只带 VID 不带 PID（如华为 `vid_12d1&subclass_42&prot_01#...`），此时
-    // PID 视为 0，由调用方按 VID 匹配。
+    // Some paths carry only a VID (e.g. Huawei `vid_12d1&subclass_42&prot_01#...`); then
+    // PID is 0 and the caller matches on VID.
     let pid = lower
         .split("pid_")
         .nth(1)
@@ -39,7 +39,7 @@ pub(crate) fn parse_vid_pid(path: &str) -> Option<(u16, u16)> {
     Some((vid, pid))
 }
 
-/// 读取设备接口路径（SetupAPI 详情缓冲区中 `cbSize` 之后的 WCHAR 字符串）。
+/// Read the interface path (the WCHAR string after `cbSize` in the SetupAPI detail buffer).
 pub(crate) unsafe fn read_interface_path(
     detail: *const SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 ) -> String {
@@ -52,9 +52,9 @@ pub(crate) unsafe fn read_interface_path(
     String::from_utf16_lossy(&w[..len])
 }
 
-/// 从接口节点向上遍历设备树，读取 `DEVPKEY_Device_SerialNumber`。
-/// 复合 USB 设备的序列号保存在「USB 设备节点」上（而非接口节点），故若接口节点没有该属性就沿
-/// 父节点继续查找，无需连接设备即可拿到与原生 fastboot 一致的序列号。
+/// Walk up from the interface node to read `DEVPKEY_Device_SerialNumber`.
+/// Composite USB serials live on the USB device node (not the interface node), so when the interface
+/// lacks it we continue to parents, matching native fastboot without connecting.
 pub(crate) unsafe fn read_serial_walk(mut devinst: DEVINST) -> Option<String> {
     for _ in 0..8 {
         let mut buf = vec![0u16; 256];
@@ -70,7 +70,7 @@ pub(crate) unsafe fn read_serial_walk(mut devinst: DEVINST) -> Option<String> {
             0,
         );
         if ret == 0 && len >= 2 {
-            let wlen = (len as usize / 2) - 1; // 去掉末尾 null 终止符
+            let wlen = (len as usize / 2) - 1; // strip the trailing NUL
             let s = String::from_utf16_lossy(&buf[..wlen]).trim().to_string();
             if !s.is_empty() {
                 return Some(s);
@@ -85,11 +85,11 @@ pub(crate) unsafe fn read_serial_walk(mut devinst: DEVINST) -> Option<String> {
     None
 }
 
-/// 枚举给定接口类 `guid` 下的所有设备接口路径及其 `DEVINST`。仅返回已知 Fastboot / Android
-/// 厂商（见 [`FASTBOOT_VIDS`]）的接口路径，避免对无关 USB 设备做后续打开尝试。
+/// Enumerate interface paths and `DEVINST` under interface class `guid`. Only known Fastboot / Android
+/// vendors (see [`FASTBOOT_VIDS`]) are returned, avoiding opens against unrelated devices.
 ///
-/// 注：本机实测 `DIGCF_ALLCLASSES` + NULL GUID 在 `SetupDiEnumDeviceInterfaces` 首调即返回
-/// `ERROR_INVALID_PARAMETER(87)` 且枚不到任何设备，故改用具体接口类 GUID。
+/// Note: `DIGCF_ALLCLASSES` with a NULL GUID made the first `SetupDiEnumDeviceInterfaces` call return
+/// `ERROR_INVALID_PARAMETER(87)` with zero devices, so a concrete interface-class GUID is used.
 pub(crate) unsafe fn collect_interface_paths(guid: &GUID) -> Vec<(String, DEVINST)> {
     let mut out: Vec<(String, DEVINST)> = Vec::new();
     let flags = DIGCF_PRESENT | DIGCF_DEVICEINTERFACE;
@@ -100,7 +100,10 @@ pub(crate) unsafe fn collect_interface_paths(guid: &GUID) -> Vec<(String, DEVINS
         flags,
     );
     if dev_info == -1 {
-        debug!("SetupDiGetClassDevsW 失败 (错误码: {})", GetLastError());
+        debug!(
+            "SetupDiGetClassDevsW failed (error code: {})",
+            GetLastError()
+        );
         return out;
     }
 
@@ -161,15 +164,15 @@ pub(crate) unsafe fn collect_interface_paths(guid: &GUID) -> Vec<(String, DEVINS
 
     let err = GetLastError();
     if err != 259 {
-        debug!("SetupDiEnumDeviceInterfaces 结束 (index={index}, err={err})");
+        debug!("SetupDiEnumDeviceInterfaces finished (index={index}, err={err})");
     }
 
     SetupDiDestroyDeviceInfoList(dev_info);
     out
 }
 
-/// 校验 `path` 是否为 Fastboot 接口（FF/42/03），读取序列号并加入设备列表。
-/// 序列号按「hub 描述符 → 设备树 walk → 协议层 getvar」三级回退。
+/// Validate that `path` is a Fastboot interface (FF/42/03), read its serial and add it to the list.
+/// Serials fall back through "hub descriptor -> device tree walk -> protocol getvar".
 pub(crate) unsafe fn try_add_fastboot_device(
     devices: &mut Vec<WinUsbDeviceInfo>,
     path: String,
@@ -177,14 +180,14 @@ pub(crate) unsafe fn try_add_fastboot_device(
 ) {
     let (vid, pid) = parse_vid_pid(&path).unwrap_or((0, 0));
     if !is_fastboot_interface(&path) {
-        debug!("接口 '{}' 不是 Fastboot 接口，跳过", path);
+        debug!("interface '{}' is not a Fastboot interface; skipping", path);
         return;
     }
     let serial = read_serial_via_hub(vid, pid, devinst)
         .or_else(|| read_serial_walk(devinst))
         .or_else(|| read_serial_via_fastboot(&path));
     debug!(
-        "设备接口: '{}' VID={:04X} PID={:04X} 序列号={:?}",
+        "device interface: '{}' VID={:04X} PID={:04X} serial={:?}",
         path, vid, pid, serial
     );
     devices.push(WinUsbDeviceInfo {
@@ -197,8 +200,8 @@ pub(crate) unsafe fn try_add_fastboot_device(
     });
 }
 
-/// 通过 SetupAPI 枚举所有 Fastboot 设备接口（双路：`ANDROID_USB_CLASS_ID` + `GUID_USB_DEVICE`）。
-/// 每条候选都经 `try_add_fastboot_device` 做 FF/42/03 校验；最后按 `(VID, PID, 序列号)` 去重。
+/// Enumerate all Fastboot interfaces via SetupAPI (two paths: `ANDROID_USB_CLASS_ID` + `GUID_USB_DEVICE`).
+/// Each candidate passes the FF/42/03 check in `try_add_fastboot_device`; duplicates are removed by (VID, PID, serial).
 pub(crate) unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
     let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
     for &guid in FASTBOOT_ENUM_GUIDS {

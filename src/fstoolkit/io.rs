@@ -1,5 +1,5 @@
-//! 统一随机读 IO 抽象。所有 FS / 镜像解析器共用 `(offset, len)` 语义，
-//! 支持普通文件、内存镜像，以及逻辑分区（super 内）Translator。
+//! Unified random-access IO abstraction. All FS / image parsers share `(offset, len)` semantics,
+//! covering plain files, in-memory images and logical-partition translators (inside super).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -7,11 +7,11 @@ use std::path::Path;
 
 use crate::fstoolkit::error::{Error, Result};
 
-/// 随机读 trait：按绝对偏移读取数据。零拷贝友好、可被所有解析器复用。
+/// Random-read trait: read at absolute offsets. Copy-friendly and reusable by every parser.
 pub trait RandomRead {
-    /// 从 `offset` 读取 `len` 字节。短读视为错误。
+    /// Read `len` bytes at `offset`. Short reads are errors.
     fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>>;
-    /// 数据源总长度。
+    /// Total length of the data source.
     fn size(&self) -> u64;
 
     fn read_u16(&mut self, off: u64) -> Result<u16> {
@@ -32,7 +32,7 @@ pub trait RandomRead {
     }
 }
 
-/// 基于普通文件的随机读。
+/// Random reads over a plain file.
 pub struct FileImage {
     file: File,
     len: u64,
@@ -56,7 +56,7 @@ impl RandomRead for FileImage {
     fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(offset))?;
         let mut buf =
-            vec![0u8; usize::try_from(len).map_err(|_| Error::msg("读取长度超过 usize"))?];
+            vec![0u8; usize::try_from(len).map_err(|_| Error::msg("read length exceeds usize"))?];
         self.file.read_exact(&mut buf)?;
         Ok(buf)
     }
@@ -66,7 +66,7 @@ impl RandomRead for FileImage {
     }
 }
 
-/// 基于内存切片（或 owning Vec）的随机读。
+/// Random reads over an in-memory slice (or owned Vec).
 pub struct MemImage<T: AsRef<[u8]>> {
     data: T,
 }
@@ -80,14 +80,14 @@ impl<T: AsRef<[u8]>> MemImage<T> {
 impl<T: AsRef<[u8]>> RandomRead for MemImage<T> {
     fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
         let data = self.data.as_ref();
-        let start = usize::try_from(offset).map_err(|_| Error::msg("偏移超过 usize"))?;
-        let n = usize::try_from(len).map_err(|_| Error::msg("长度超过 usize"))?;
+        let start = usize::try_from(offset).map_err(|_| Error::msg("offset exceeds usize"))?;
+        let n = usize::try_from(len).map_err(|_| Error::msg("length exceeds usize"))?;
         let end = start
             .checked_add(n)
-            .ok_or_else(|| Error::msg("读取范围溢出"))?;
+            .ok_or_else(|| Error::msg("read range overflows"))?;
         if end > data.len() {
             return Err(Error::msg(format!(
-                "读取越界: offset={offset} len={len} size={}",
+                "read out of bounds: offset={offset} len={len} size={}",
                 data.len()
             )));
         }

@@ -1,3 +1,3 @@
-//! 自研 DEFLATE 解压（仅 update.zip 内的 deflate 条目需要）。
+//! Self-contained DEFLATE decompression (only needed for deflate entries in update.zip).
 
 pub mod deflate;

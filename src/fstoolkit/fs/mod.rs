@@ -1,4 +1,4 @@
-//! 文件系统层：仅保留 format 所需的最小镜像生成。
+//! Filesystem layer: only the minimal image generation needed by format.
 
 pub mod f2fs;
 

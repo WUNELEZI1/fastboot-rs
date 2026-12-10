@@ -1,7 +1,7 @@
-//! 连接 / 传输 / Fastboot 协议。
+//! Connection / transport / Fastboot protocol.
 //!
-//! Windows：WinUSB / androidusb.sys 三条打开回退链。
-//! Linux/macOS：vendored libusb（见 `libusb_backend`）；协议层对两平台通用，仅底层原语按平台切换。
+//! Windows: a three-step open fallback chain over WinUSB / androidusb.sys.
+//! The protocol layer is shared across platforms; only the low-level primitives switch per platform.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,37 +27,37 @@ use crate::usb::WinUsbDeviceInfo;
 use crate::usb::enumerate::{collect_interface_paths, parse_vid_pid, read_interface_path};
 use crate::usb::{DEVINST, FASTBOOT_ENUM_GUIDS, GUID_USB_HUB};
 
-/// 批量传输（读）超时（毫秒）。离线命令后设备不回包时，避免 `read_raw` 无限阻塞。
+/// Bulk read timeout (ms), so `read_raw` never blocks forever after an offline command.
 const READ_TIMEOUT_MS: u32 = 2000;
-/// WinUSB 管道策略：传输超时（按 usbioctl.h 取值 0x03）。
+/// WinUSB pipe policy: transfer timeout (0x03 per usbioctl.h).
 const PIPE_TRANSFER_TIMEOUT: u32 = 0x03;
-/// USB 端点传输类型：BULK。
+/// USB endpoint transfer type: BULK.
 const ENDPOINT_TRANSFER_TYPE_BULK: u8 = 0x02;
 /// `USB_CONNECTION_STATUS::DeviceConnected`。
 const USB_CONNECTION_STATUS_CONNECTED: u32 = 1;
 
-/// 判断错误是否为「端点读超时」（错误码 121 / `ERROR_SEM_TIMEOUT`），用于重操作期间的有限重试。
+/// Whether an error is an endpoint read timeout (121 / `ERROR_SEM_TIMEOUT`), used for bounded retries.
 fn is_sem_timeout(e: &crate::error::Error) -> bool {
-    e.to_string().contains("错误码 121")
+    e.to_string().contains("error code 121")
 }
 
-// ==================== 传输后端 ====================
+// ==================== transport backends ====================
 
 enum Transport {
-    /// androidusb.sys 复合接口：接口句柄 + 批量读写管道句柄。
+    /// androidusb.sys composite interface: interface handle plus bulk read/write pipe handles.
     Composite {
         interface: HANDLE,
         read_pipe: HANDLE,
         write_pipe: HANDLE,
     },
-    /// WinUSB 设备：接口句柄 + WinUSB 句柄 + 管道 ID。
+    /// WinUSB device: interface handle, WinUSB handle and pipe ids.
     WinUsb {
         interface: HANDLE,
         handle: WINUSB_INTERFACE_HANDLE,
         read_pipe: u8,
         write_pipe: u8,
     },
-    /// Fastboot over TCP（官方 `-s tcp:HOST[:PORT]`）。
+    /// Fastboot over TCP (official `-s tcp:HOST[:PORT]`).
     Tcp(crate::fastboot_tcp::TcpFastboot),
 }
 
@@ -68,7 +68,7 @@ impl Drop for Transport {
     fn drop(&mut self) {
         unsafe {
             match self {
-                // TcpFastboot 自身 drop 时关闭 socket，无需额外处理。
+                // TcpFastboot closes its socket on drop; nothing extra to do.
                 Transport::Tcp(_) => {}
                 Transport::Composite {
                     interface,
@@ -98,7 +98,7 @@ impl Drop for Transport {
     }
 }
 
-// ==================== Fastboot 响应类型 ====================
+// ==================== Fastboot response types ====================
 
 #[derive(Debug, PartialEq, Eq)]
 enum FastbootResponse {
@@ -109,51 +109,51 @@ enum FastbootResponse {
     Data(u32),
 }
 
-/// 一条 Fastboot 响应行的语义化表示，供上层渲染成原生 fastboot 格式。
+/// Semantic form of one Fastboot response line, rendered upstream in native fastboot format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseLine {
-    /// INFO 响应，渲染为 `(bootloader) <text>`。
+    /// INFO response, rendered as `(bootloader) <text>`.
     Info(String),
-    /// TEXT 响应，原样输出。
+    /// TEXT response, printed verbatim.
     Text(String),
-    /// OKAY 响应（含可能的 OKAY 数据）。
+    /// OKAY response (possibly with OKAY data).
     Okay(String),
-    /// FAIL 响应（含设备返回的原因）。
+    /// FAIL response (with the device-provided reason).
     Fail(String),
-    /// DATA 响应（含后续下载字节数）。
+    /// DATA response (with the number of bytes that follow).
     Data(u32),
 }
 
-/// sparse 分片刷写的阶段事件，供 `flash` 的 `on_piece` 回调渲染官方风格输出。
+/// Stage events during sparse chunk flashing, rendered by `flash`'s `on_piece` callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PieceStage {
     Sending,
     Written,
 }
 
-// ==================== 客户端 ====================
+// ==================== client ====================
 
-/// 跨平台 Fastboot 客户端：Windows 走 WinUSB，其他平台走 vendored libusb。
+/// Fastboot client: WinUSB on Windows, vendored libusb elsewhere.
 pub struct FastbootClient {
     transport: Transport,
     max_out: usize,
     max_in: usize,
-    /// `max-download-size` 缓存。官方 fastboot 只在会话开始时查询一次，
-    /// 这里同样缓存，避免每条命令前重复 getvar（也保证与官方的命令序列一致）。
+    /// `max-download-size` cache. Official fastboot queries it once per session;
+    /// caching likewise avoids a getvar per command (and keeps the command sequence identical).
     max_download: Option<u32>,
-    /// 连接时记录的设备 VID/PID，用于 reboot 后判断"是否已切换到不同 PID 的新模式"。
+    /// Device VID/PID recorded at connect time, used after reboot to detect a new mode with a different PID.
     pub(crate) vid: u16,
     pub(crate) pid: u16,
 }
 
 impl FastbootClient {
-    /// 枚举所有 Fastboot 设备。序列号直接读取 USB 设备描述符，无需连接设备，故同步返回。
+    /// Enumerate all Fastboot devices. Serials are read from USB descriptors without connecting, so this is synchronous.
     pub fn enumerate() -> Result<Vec<WinUsbDeviceInfo>> {
         Ok(unsafe { crate::usb::enumerate::find_fastboot_devices() })
     }
 
-    /// 轻量候选枚举：返回所有「真正 Fastboot 接口」(FF/42/03) 的 `(VID, PID)`，`reboot` 后轮询用。
-    /// 只校验接口描述符、不读序列号，开销可控；每条候选都做 FF/42/03 校验，拒绝 ADB/MTP。
+    /// Lightweight candidate enumeration: `(VID, PID)` of every real Fastboot interface (FF/42/03), polled after `reboot`.
+    /// Validates interface descriptors only (no serial reads) with bounded cost; FF/42/03 checks reject ADB/MTP.
     pub fn enumerate_candidates() -> Vec<(u16, u16)> {
         let mut out: Vec<(u16, u16)> = Vec::new();
         for guid in FASTBOOT_ENUM_GUIDS {
@@ -172,7 +172,7 @@ impl FastbootClient {
         out
     }
 
-    /// 连接网络设备（官方 `-s tcp:HOST[:PORT]`）。`udp:` 明确报不支持。
+    /// Connect to a network device (official `-s tcp:HOST[:PORT]`). `udp:` is explicitly unsupported.
     pub fn connect_tcp(spec: &str) -> Result<Self> {
         if spec.starts_with("udp:") {
             return Err(crate::fastboot_tcp::unsupported_udp(spec));
@@ -189,12 +189,12 @@ impl FastbootClient {
         })
     }
 
-    /// 连接到 Fastboot 设备。
+    /// Connect to a Fastboot device.
     pub fn connect(info: &WinUsbDeviceInfo) -> Result<Self> {
         unsafe { windows_connect::connect_device(info) }
     }
 
-    // ---- 底层 USB 通信 ----
+    // ---- low-level USB communication ----
 
     fn send_data(&mut self, data: &[u8]) -> Result<()> {
         unsafe {
@@ -209,7 +209,7 @@ impl FastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        bail!("写入端点失败: 错误码 {}", GetLastError());
+                        bail!("endpoint write failed: error code {}", GetLastError());
                     }
                 }
                 Transport::Tcp(t) => {
@@ -228,7 +228,7 @@ impl FastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        bail!("写入端点失败: 错误码 {}", GetLastError());
+                        bail!("endpoint write failed: error code {}", GetLastError());
                     }
                 }
             }
@@ -236,7 +236,7 @@ impl FastbootClient {
         Ok(())
     }
 
-    /// 从 IN 端点读取响应。`SEM_TIMEOUT(121)` 时有限重试，给设备留出重操作时间。
+    /// Read a response from the IN endpoint. `SEM_TIMEOUT(121)` triggers bounded retries for long operations.
     fn read_raw(&mut self) -> Result<Vec<u8>> {
         const MAX_TIMEOUT_RETRIES: u32 = 60;
         for attempt in 0..MAX_TIMEOUT_RETRIES {
@@ -266,7 +266,7 @@ impl FastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        bail!("读取端点失败: 错误码 {}", GetLastError());
+                        bail!("endpoint read failed: error code {}", GetLastError());
                     }
                 }
                 Transport::WinUsb {
@@ -281,7 +281,7 @@ impl FastbootClient {
                         std::ptr::null_mut(),
                     ) == FALSE
                     {
-                        bail!("读取端点失败: 错误码 {}", GetLastError());
+                        bail!("endpoint read failed: error code {}", GetLastError());
                     }
                 }
             }
@@ -290,20 +290,20 @@ impl FastbootClient {
         Ok(buf)
     }
 
-    // ---- 协议 ----
+    // ---- protocol ----
 
     fn parse_resp(bytes: &[u8]) -> Result<FastbootResponse> {
         if bytes.len() < 4 {
-            bail!("USB 响应太短: {} 字节", bytes.len());
+            bail!("USB response too short: {} bytes", bytes.len());
         }
-        let status =
-            std::str::from_utf8(&bytes[..4]).map_err(|e| anyhow!("响应状态解析失败: {e}"))?;
+        let status = std::str::from_utf8(&bytes[..4])
+            .map_err(|e| anyhow!("failed to parse response status: {e}"))?;
         let data_end = bytes[4..]
             .iter()
             .position(|&b| b == 0x00)
             .unwrap_or(bytes.len() - 4);
         let data = std::str::from_utf8(&bytes[4..4 + data_end])
-            .map_err(|e| anyhow!("响应数据解析失败: {e}"))?
+            .map_err(|e| anyhow!("failed to parse response data: {e}"))?
             .trim();
         match status {
             "OKAY" => Ok(FastbootResponse::Okay(data.to_string())),
@@ -312,7 +312,7 @@ impl FastbootClient {
             "TEXT" => Ok(FastbootResponse::Text(data.to_string())),
             "DATA" => {
                 let size = u32::from_str_radix(data, 16)
-                    .map_err(|_| anyhow!("DATA 响应长度解析失败: {data}"))?;
+                    .map_err(|_| anyhow!("failed to parse DATA response length: {data}"))?;
                 Ok(FastbootResponse::Data(size))
             }
             // AOSP fastboot treats an unrecognised status word as a FAILED
@@ -325,7 +325,7 @@ impl FastbootClient {
         }
     }
 
-    /// 发送一条命令并收集全部响应行（INFO/TEXT/Okay/Fail/Data）。
+    /// Send a command and collect all response lines (INFO/TEXT/Okay/Fail/Data).
     pub fn command(&mut self, cmd: &str) -> Result<Vec<ResponseLine>> {
         self.send_data(cmd.as_bytes())?;
         let mut out = Vec::new();
@@ -351,7 +351,7 @@ impl FastbootClient {
         Ok(out)
     }
 
-    /// 只发送命令、不等待响应（用于 reboot/continue/powerdown）。发送后仍尽力读取一次确认。
+    /// Send a command without waiting (reboot/continue/powerdown), still attempting one read for confirmation.
     pub fn send_only(&mut self, cmd: &str) -> Result<()> {
         self.send_data(cmd.as_bytes())?;
         if let Ok(resp) = self.read_raw() {
@@ -360,7 +360,7 @@ impl FastbootClient {
         Ok(())
     }
 
-    /// 主动关闭 USB 连接，释放句柄，让设备干净地重新枚举（reboot 后必需）。
+    /// Close the USB connection and release handles so the device re-enumerates cleanly (required after reboot).
     pub fn close(&mut self) {
         unsafe {
             match &mut self.transport {
@@ -368,8 +368,8 @@ impl FastbootClient {
                     t.close();
                 }
                 Transport::WinUsb { interface, .. } => {
-                    // 离线命令后设备多处于 surprise-removed 过渡态，此时 WinUsb_Free 可能阻塞或
-                    // 触发访问冲突；只需关闭底层文件句柄即可释放接口，残留 WinUSB 句柄由进程退出回收。
+                    // After an offline command the device is often in a surprise-removed state, where WinUsb_Free may block or
+                    // fault; closing the underlying file handle releases the interface and process exit reclaims the rest.
                     if *interface != INVALID_HANDLE_VALUE {
                         CloseHandle(*interface);
                     }
@@ -398,7 +398,7 @@ impl FastbootClient {
         }
     }
 
-    /// 获取单个变量（优先 OKAY 数据，其次 INFO 文本）。
+    /// Fetch a single variable (prefer OKAY data, then INFO text).
     pub fn get_var(&mut self, name: &str) -> Result<String> {
         let lines = self.command(&format!("getvar:{name}"))?;
         let mut info_acc = String::new();
@@ -412,7 +412,7 @@ impl FastbootClient {
                     info_acc.push_str(&t);
                 }
                 ResponseLine::Okay(d) => okay = d,
-                ResponseLine::Fail(r) => bail!("获取变量失败: {r}"),
+                ResponseLine::Fail(r) => bail!("getvar failed: {r}"),
                 ResponseLine::Data(_) => {}
             }
         }
@@ -421,7 +421,7 @@ impl FastbootClient {
         } else if !info_acc.is_empty() {
             Ok(info_acc)
         } else {
-            bail!("获取变量失败: {name}")
+            bail!("getvar failed: {name}")
         }
     }
 
@@ -429,14 +429,14 @@ impl FastbootClient {
         let lines = self.command(cmd)?;
         for l in &lines {
             if let ResponseLine::Fail(r) = l {
-                debug!("命令 '{cmd}' 被设备拒绝: {r}");
+                debug!("command '{cmd}' rejected by device: {r}");
                 bail!("{r}");
             }
         }
         Ok(())
     }
 
-    /// 刷写分区：自动识别 sparse，超大则 resparse 分片。
+    /// Flash a partition: auto-detect sparse and resparse into chunks when oversized.
     pub fn flash(
         &mut self,
         partition: &str,
@@ -477,11 +477,11 @@ impl FastbootClient {
                 let data = self.trim_avb_footer(partition, image_data);
                 self.flash_raw(partition, data, block, progress)
             }
-            Err(e) => bail!("sparse 镜像解析失败: {e}"),
+            Err(e) => bail!("failed to parse sparse image: {e}"),
         }
     }
 
-    /// 动态分区刷写前：若 `need` 超过当前 `partition-size`，先 resize 扩容。
+    /// Before flashing a dynamic partition: resize up first when `need` exceeds `partition-size`.
     fn maybe_resize_for_flash(&mut self, partition: &str, need: u64) -> Result<()> {
         if need == 0 {
             return Ok(());
@@ -510,12 +510,12 @@ impl FastbootClient {
         Ok(())
     }
 
-    /// 擦除分区（需检查响应，避免设备拒绝时谎报成功）。
+    /// Erase a partition (checks the response so a refusal is not reported as success).
     pub fn erase(&mut self, partition: &str) -> Result<()> {
         self.run_cmd_check(&format!("erase:{partition}"))
     }
 
-    /// 下载数据到设备 buffer（用于 `stage` / `boot` 等）。
+    /// Download data into the device buffer (for `stage` / `boot`, etc.).
     pub fn download(&mut self, data: &[u8], progress: Option<Arc<AtomicU64>>) -> Result<()> {
         let block = self.safe_block_size();
         self.max_out = block;
@@ -525,7 +525,7 @@ impl FastbootClient {
         Ok(())
     }
 
-    /// 读取设备返回的 `size` 字节并写入 `writer`（`upload` 回读用，流式避免大分区 OOM）。
+    /// Read `size` bytes from the device into `writer` (for `upload`; streaming avoids OOM on large partitions).
     fn read_data_to<W: std::io::Write>(&mut self, size: u32, writer: &mut W) -> Result<()> {
         let mut remaining = size;
         while remaining > 0 {
@@ -534,7 +534,7 @@ impl FastbootClient {
             if take > 0 {
                 writer
                     .write_all(&resp[..take])
-                    .map_err(|e| anyhow!("写入上传数据失败: {e}"))?;
+                    .map_err(|e| anyhow!("failed to write upload data: {e}"))?;
                 remaining -= take as u32;
             }
             if remaining == 0 {
@@ -546,13 +546,15 @@ impl FastbootClient {
             match Self::parse_resp(&resp)? {
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
                 FastbootResponse::Okay(_) => return Ok(()),
-                FastbootResponse::Fail(reason) => bail!("upload 完成确认失败: {reason}"),
-                FastbootResponse::Data(_) => bail!("upload 响应异常（数据阶段后出现 DATA）"),
+                FastbootResponse::Fail(reason) => bail!("upload finalize failed: {reason}"),
+                FastbootResponse::Data(_) => {
+                    bail!("unexpected upload response (DATA after data phase)")
+                }
             }
         }
     }
 
-    /// 读取分区内容到文件（`upload` / `fetch`）。
+    /// Read partition contents into a file (`upload` / `fetch`).
     pub fn upload_to_file(&mut self, partition: &str, out: &mut std::fs::File) -> Result<u64> {
         self.send_data(format!("upload:{partition}").as_bytes())?;
         let size = loop {
@@ -560,17 +562,17 @@ impl FastbootClient {
             match Self::parse_resp(&resp)? {
                 FastbootResponse::Data(sz) => break sz,
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
-                FastbootResponse::Okay(_) => bail!("upload 未返回 DATA"),
-                FastbootResponse::Fail(reason) => bail!("upload:{partition} 失败: {reason}"),
+                FastbootResponse::Okay(_) => bail!("upload did not return DATA"),
+                FastbootResponse::Fail(reason) => bail!("upload:{partition} failed: {reason}"),
             }
         };
         self.read_data_to(size, out)?;
         Ok(size as u64)
     }
 
-    /// 读取设备 stage buffer 到文件（与 `stage` 反向：`stage` 把本地文件下载到设备
-    /// buffer，`get_staged` 把设备 buffer 读回本地文件）。发送 `get_staged`，读取
-    /// `DATA<size>` 后按 size 读取数据并写入 `out`（流式，避免大 buffer OOM）。
+    /// Read the device stage buffer into a file (the reverse of `stage`, which downloads a local file
+    /// into the device buffer). Sends `get_staged`, reads `DATA<size>` and
+    /// streams the payload into `out` (avoiding large buffers).
     pub fn get_staged_to_file(&mut self, out: &mut std::fs::File) -> Result<u64> {
         self.send_data(b"get_staged")?;
         let size = loop {
@@ -578,31 +580,31 @@ impl FastbootClient {
             match Self::parse_resp(&resp)? {
                 FastbootResponse::Data(sz) => break sz,
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
-                FastbootResponse::Okay(_) => bail!("get_staged 未返回 DATA"),
-                FastbootResponse::Fail(reason) => bail!("get_staged 失败: {reason}"),
+                FastbootResponse::Okay(_) => bail!("get_staged did not return DATA"),
+                FastbootResponse::Fail(reason) => bail!("get_staged failed: {reason}"),
             }
         };
         self.read_data_to(size, out)?;
         Ok(size as u64)
     }
 
-    /// 清空设备上的 GSI 安装状态（fastbootd）：发送 `gsi:wipe`。
+    /// Clear the GSI install state (fastbootd) by sending `gsi:wipe`.
     pub fn gsi_wipe(&mut self) -> Result<()> {
         self.run_cmd_check("gsi:wipe")
     }
 
-    /// 下载内核（及可选 ramdisk）到 buffer 后发送 `boot`，不刷写分区。
-    /// 从 RAM 启动已打包好的 boot 镜像（不刷写）。
+    /// Download the kernel (and optional ramdisk) to the buffer, then send `boot` without flashing.
+    /// Boot an already-built boot image from RAM (no flashing).
     ///
-    /// 官方 fastboot 的实现是「先 `download:<size>` 下发整包，再发送裸 `boot`」，
-    /// 而不是 `boot:<kernel>:<ramdisk>:<second>`——后者是部分实现（含旧版本本文
-    /// 实现）的误用，真实设备只认前者。
+    /// Official fastboot sends `download:<size>` with the whole image and then a bare `boot`,
+    /// not `boot:<kernel>:<ramdisk>:<second>`; the latter is a misuse found in some implementations
+    /// (including older versions of this file); real devices accept only the former.
     pub fn boot(&mut self, image: &[u8]) -> Result<()> {
         self.download(image, None)?;
         self.run_cmd_check("boot")
     }
 
-    /// 创建动态分区，size 对齐到 `erase-block-size`。
+    /// Create a logical partition with size aligned to `erase-block-size`.
     pub fn create_logical_partition(&mut self, partition: &str, size: u64) -> Result<()> {
         let aligned = match self.get_var("erase-block-size") {
             Ok(s) => {
@@ -614,7 +616,7 @@ impl FastbootClient {
         self.run_cmd_check(&format!("create-logical-partition:{partition}:{aligned}"))
     }
 
-    /// 更新 super 分区：下载 super 镜像后刷写；retrofit 设备先发 `oem allow-flash-super`。
+    /// Update the super partition: download the image and flash it; retrofit devices first send `oem allow-flash-super`.
     pub fn update_super(&mut self, data: &[u8]) -> Result<()> {
         if let Ok(name) = self.get_var("super-partition-name") {
             let name = name.trim();
@@ -625,13 +627,13 @@ impl FastbootClient {
         self.flash("super", data, None, None)
     }
 
-    /// 安装 GSI（下载镜像到 buffer 后发送 `gsi`）。
+    /// Install a GSI (download the image into the buffer, then send `gsi`).
     pub fn gsi(&mut self, data: &[u8]) -> Result<()> {
         self.download(data, None)?;
         self.run_cmd_check("gsi")
     }
 
-    /// 执行 snapshot-update（`cancel` / `merge`）。
+    /// Run snapshot-update (`cancel` / `merge`).
     pub fn snapshot_update(&mut self, action: &str) -> Result<()> {
         let cmd = format!("snapshot-update {action}");
         self.send_data(cmd.as_bytes())?;
@@ -641,21 +643,21 @@ impl FastbootClient {
                 FastbootResponse::Info(t) => eprintln!("(bootloader) {t}"),
                 FastbootResponse::Text(t) => eprintln!("{t}"),
                 FastbootResponse::Okay(_) => return Ok(()),
-                FastbootResponse::Fail(reason) => bail!("{cmd} 失败: {reason}"),
-                _ => bail!("{cmd} 响应异常"),
+                FastbootResponse::Fail(reason) => bail!("{cmd} failed: {reason}"),
+                _ => bail!("unexpected {cmd} response"),
             }
         }
     }
 
-    /// 安装签名（下载 256 字节签名后发送 `signature`）。
+    /// Install a signature (download 256 bytes, then send `signature`).
     pub fn signature(&mut self, data: &[u8]) -> Result<()> {
         self.download(data, None)?;
         self.run_cmd_check("signature")
     }
 
-    /// 格式化分区，自实现 ext4 / f2fs / raw 镜像（见 [`crate::ext4`] 与 `fstoolkit::fs::f2fs`）。
-    /// 格式化分区。`size_override` 来自 `format:FS:SIZE` 内联语法；为 None 时查询设备
-    /// 的 `partition-size`。
+    /// Format a partition with self-contained ext4 / f2fs / raw images (see [`crate::ext4`] and `fstoolkit::fs::f2fs`).
+    /// Format a partition. `size_override` comes from `format:FS:SIZE`; when None the device's
+    /// `partition-size` is queried.
     pub fn format_partition(
         &mut self,
         partition: &str,
@@ -681,7 +683,7 @@ impl FastbootClient {
         match fstype.as_str() {
             "ext4" | "ext3" | "ext2" => {
                 debug!(
-                    "文件系统: {} (分区: '{}', 大小: {} 字节)",
+                    "filesystem: {} (partition: '{}', size: {} bytes)",
                     fstype, partition, size
                 );
                 let prefix = crate::ext4::create_minimal_ext4(size);
@@ -689,39 +691,42 @@ impl FastbootClient {
             }
             "f2fs" => {
                 debug!(
-                    "文件系统: f2fs (分区: '{}', 大小: {} 字节)",
+                    "filesystem: f2fs (partition: '{}', size: {} bytes)",
                     partition, size
                 );
                 let prefix = crate::fstoolkit::fs::f2fs::create_minimal_f2fs(size);
                 self.flash_sparse_from_prefix(partition, &prefix)?;
             }
             "raw" => {
-                debug!("文件系统: raw (分区: '{}'), 直接擦除", partition);
+                debug!(
+                    "filesystem: raw (partition: '{}'), erasing directly",
+                    partition
+                );
                 self.erase(partition)?;
             }
             s if s.contains("raw") => {
                 debug!(
-                    "文件系统: {} (分区: '{}'), 按 raw 处理直接擦除",
+                    "filesystem: {} (partition: '{}'), treating as raw and erasing",
                     fstype, partition
                 );
                 self.erase(partition)?;
             }
             _ => bail!(
-                "不支持的文件系统类型: {} (仅支持 ext4/ext3/ext2/f2fs/raw)",
+                "unsupported filesystem type: {} (supported: ext4/ext3/ext2/f2fs/raw)",
                 fstype
             ),
         }
         Ok(())
     }
 
-    // ---- sparse / 逻辑分区辅助 ----
+    // ---- sparse / logical partition helpers ----
 
-    /// 用「结构前缀 + 其余全零」封装 sparse 后刷写：先 erase 清旧数据，再只写结构块
-    /// （`allow_dont_care=false` 用 FILL(0) 写零，规避部分设备拒绝 DONT_CARE 的问题）。
-    /// 把主机侧生成的最小文件系统前缀以 sparse 形式刷入。
+    /// Wrap a structural prefix plus zeros as sparse and flash it: erase first, then write only structural blocks
+    /// (`allow_dont_care=false` emits FILL(0) because some devices reject DONT_CARE).
+    /// Flash a minimal host-generated filesystem prefix as sparse.
     ///
-    /// 与官方 `format` 一致：**不先 erase**（官方在 bootloader 模式下直接用
-    /// mke2fs 生成镜像后 download+flash，擦除会多一次设备往返）。
+    /// Matches official `format`: **no erase first** (official builds an image with mke2fs
+    /// and downloads+flashes it; erasing would add a device round-trip).
     fn flash_sparse_from_prefix(&mut self, partition: &str, prefix: &[u8]) -> Result<()> {
         let mut sparse = Vec::new();
         crate::fstoolkit::image::sparse::SparseImage::write_partition_sparse(
@@ -734,11 +739,11 @@ impl FastbootClient {
         self.flash(partition, &sparse, None, None)
     }
 
-    /// 官方行为：镜像大于分区、且尾部带 AVB footer 时，只刷 `original_image_size`
-    /// 指定的部分（footer 属于校验信息，不该写进分区）。
+    /// Official behaviour: when the image exceeds the partition and ends with an AVB footer, flash only
+    /// `original_image_size` bytes (the footer is verification data and must not be written).
     ///
-    /// AVB footer 固定 64 字节，结尾 magic 为 `AVBf`，`original_image_size`
-    /// 位于其偏移 12 处（u64 大端）。
+    /// The AVB footer is 64 bytes, ends with magic `AVBf`, and stores `original_image_size`
+    /// at offset 12 (big-endian u64).
     fn trim_avb_footer<'a>(&mut self, partition: &str, data: &'a [u8]) -> &'a [u8] {
         if data.len() < 64 {
             return data;
@@ -764,7 +769,7 @@ impl FastbootClient {
         if orig == 0 || orig > part_size || orig as usize >= data.len() {
             return data;
         }
-        // 与官方 fastboot 相同的告警文本（分区名去掉槽位后缀）。
+        // Same warning text as official fastboot (partition name without the slot suffix).
         let base = partition
             .strip_suffix("_a")
             .or_else(|| partition.strip_suffix("_b"))
@@ -793,7 +798,7 @@ impl FastbootClient {
         Ok(())
     }
 
-    /// 逐 chunk 还原为字节流并 download+flash（刷写前先 CRC 校验）。
+    /// Reassemble chunks into a byte stream and download+flash (CRC-checked before flashing).
     fn flash_sparse(
         &mut self,
         partition: &str,
@@ -802,7 +807,7 @@ impl FastbootClient {
         progress: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
         if let Err(e) = img.verify_crc() {
-            bail!("sparse 镜像校验失败，取消刷写: {e}");
+            bail!("sparse image verification failed, aborting flash: {e}");
         }
         for chunk in img.chunks() {
             match chunk {
@@ -831,7 +836,7 @@ impl FastbootClient {
         Ok(())
     }
 
-    /// 下载一段数据并立即 flash 到分区（bootloader 在多次 flash 间保持偏移、顺序追加）。
+    /// Download one segment and flash it immediately (the bootloader keeps the offset and appends).
     fn download_and_flash(
         &mut self,
         partition: &str,
@@ -885,7 +890,7 @@ impl FastbootClient {
         Ok(())
     }
 
-    /// 查询并缓存 `max-download-size`（官方只在会话开始时查一次）。
+    /// Query and cache `max-download-size` (official queries it once per session).
     fn query_max_download(&mut self) -> u32 {
         if let Some(v) = self.max_download {
             return v;
@@ -922,8 +927,8 @@ impl FastbootClient {
         self.start_command_download(&format!("download:{size:08x}"), size, progress)
     }
 
-    /// 发送任意「先回 DATA 再收数据」的命令（download / boot / flash:raw 等），
-    /// 随后由 [`DataDownload`] 负责按 max-download-size 分片下发并等待 OKAY。
+    /// Send any command that answers DATA before receiving data (download / boot / flash:raw, etc.);
+    /// [`DataDownload`] then splits by max-download-size and waits for OKAY.
     fn start_command_download(
         &mut self,
         cmd: &str,
@@ -943,14 +948,16 @@ impl FastbootClient {
                     });
                 }
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
-                FastbootResponse::Okay(_) => bail!("下载准备失败: 设备返回 OKAY (预期 DATA)"),
-                FastbootResponse::Fail(reason) => bail!("下载准备失败: {reason}"),
+                FastbootResponse::Okay(_) => {
+                    bail!("download setup failed: device returned OKAY (expected DATA)")
+                }
+                FastbootResponse::Fail(reason) => bail!("download setup failed: {reason}"),
             }
         }
     }
 }
 
-// ==================== 下载辅助 ====================
+// ==================== download helpers ====================
 
 struct DataDownload<'a> {
     client: &'a mut FastbootClient,
@@ -978,7 +985,7 @@ impl DataDownload<'_> {
     fn update_size(&mut self, size: u32) -> Result<()> {
         if size > self.left {
             bail!(
-                "下载数据量超过预期: 预期剩余 {} 字节, 实际写入 {} 字节",
+                "download exceeds expectation: {} bytes remaining, {} bytes written",
                 self.left,
                 size
             );
@@ -990,7 +997,7 @@ impl DataDownload<'_> {
     fn finish(self) -> Result<()> {
         if self.left != 0 {
             bail!(
-                "下载数据量不匹配: 预期 {} 字节, 剩余 {} 字节未发送",
+                "download size mismatch: expected {} bytes, {} bytes left unsent",
                 self.size,
                 self.left
             );
@@ -999,9 +1006,9 @@ impl DataDownload<'_> {
             let resp = self.client.read_raw()?;
             match FastbootClient::parse_resp(&resp)? {
                 FastbootResponse::Okay(_) => return Ok(()),
-                FastbootResponse::Fail(reason) => bail!("下载失败: {reason}"),
+                FastbootResponse::Fail(reason) => bail!("download failed: {reason}"),
                 FastbootResponse::Info(_) | FastbootResponse::Text(_) => continue,
-                _ => bail!("下载响应异常"),
+                _ => bail!("unexpected download response"),
             }
         }
     }
@@ -1010,9 +1017,9 @@ impl DataDownload<'_> {
 mod windows_connect {
     use super::*;
 
-    // ==================== 连接实现 ====================
+    // ==================== connection implementation ====================
 
-    /// 查询某个 WinUSB 接口（iface 索引）的批量读写管道。
+    /// Query the bulk read/write pipes of a WinUSB interface (by index).
     unsafe fn query_pipes(handle: WINUSB_INTERFACE_HANDLE, iface: u8) -> Option<(u8, u8)> {
         let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
         if WinUsb_QueryInterfaceSettings(handle, iface, &mut if_desc) != TRUE {
@@ -1037,7 +1044,7 @@ mod windows_connect {
         }
     }
 
-    /// 判断某个 WinUSB 接口（iface 索引）是否为 Android Fastboot 供应商接口：class=0xFF、
+    /// Whether a WinUSB interface (by index) is an Android Fastboot vendor interface: class=0xFF,
     /// subclass=0x42、protocol=0x03。
     unsafe fn iface_is_fastboot(handle: WINUSB_INTERFACE_HANDLE, iface: u8) -> bool {
         let mut if_desc: USB_INTERFACE_DESCRIPTOR = std::mem::zeroed();
@@ -1049,12 +1056,12 @@ mod windows_connect {
             && if_desc.bInterfaceProtocol == 0x03
     }
 
-    /// 判断某个设备接口路径是否对应真正的 Fastboot 接口（FF/42/03）。仅当能确认是标准 fastboot
-    /// 接口时才返回 true；任何打开/初始化失败都返回 false，从而被枚举过滤掉（排除 ADB 等）。
+    /// Whether a device interface path is a real Fastboot interface (FF/42/03). True only when a standard
+    /// fastboot interface is confirmed; any open/init failure returns false so enumeration filters it out (e.g. ADB).
     pub(crate) unsafe fn is_fastboot_interface(path: &str) -> bool {
         let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        // 设备刚进入 Fastboot / 刚插拔时 WinUSB 驱动可能尚未绑定，CreateFile 会短暂返回
-        // ACCESS_DENIED(5)，重试若干次平滑瞬态。
+        // Right after entering Fastboot or replugging, the WinUSB driver may not be bound yet and CreateFile
+        // briefly returns ACCESS_DENIED(5); retries smooth over the transient state.
         let mut h = INVALID_HANDLE_VALUE;
         let mut last_err = 0u32;
         for _ in 0..4 {
@@ -1078,7 +1085,7 @@ mod windows_connect {
         }
         if h == INVALID_HANDLE_VALUE {
             debug!(
-                "is_fastboot_interface: CreateFile 失败 (错误码 {})",
+                "is_fastboot_interface: CreateFile failed (error code {})",
                 last_err
             );
             return false;
@@ -1110,7 +1117,7 @@ mod windows_connect {
         is_fb
     }
 
-    /// 构造 WinUSB 客户端。
+    /// Build a WinUSB client.
     unsafe fn make_winusb_client(
         interface: HANDLE,
         handle: WINUSB_INTERFACE_HANDLE,
@@ -1134,7 +1141,7 @@ mod windows_connect {
         }
     }
 
-    /// 为 WinUSB 读管道设置传输超时，避免离线命令后设备不回包时读取无限阻塞。
+    /// Set the WinUSB read-pipe transfer timeout so reads never block after an offline command.
     unsafe fn set_winusb_read_timeout(handle: WINUSB_INTERFACE_HANDLE, read_pipe: u8) {
         let t = READ_TIMEOUT_MS;
         WinUsb_SetPipePolicy(
@@ -1146,7 +1153,7 @@ mod windows_connect {
         );
     }
 
-    /// 以 WinUSB 方式打开一个设备接口路径，返回 `(客户端, 是否标准 fastboot 接口)`。
+    /// Open a device interface path via WinUSB, returning `(client, is_standard_fastboot)`.
     unsafe fn open_winusb_path(path: &str, vid: u16, pid: u16) -> Option<(FastbootClient, bool)> {
         let pw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -1172,14 +1179,16 @@ mod windows_connect {
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
         if h == INVALID_HANDLE_VALUE {
-            debug!("CreateFile 打开失败 (错误码 {})", last_err);
+            debug!("CreateFile failed (error code {})", last_err);
             return None;
         }
 
         let mut winusb_handle: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
         if WinUsb_Initialize(h, &mut winusb_handle) != TRUE {
             let e = GetLastError();
-            debug!("WinUsb_Initialize 失败 (错误码 {e})，该路径背后可能不是 WinUSB 驱动");
+            debug!(
+                "WinUsb_Initialize failed (error code {e}); the path may not be backed by WinUSB"
+            );
             CloseHandle(h);
             return None;
         }
@@ -1187,7 +1196,7 @@ mod windows_connect {
         if let Some((read_pipe, write_pipe)) = query_pipes(winusb_handle, 0) {
             let canonical = iface_is_fastboot(winusb_handle, 0);
             debug!(
-                "WinUSB 接口0 连接成功 (r=0x{:02X} w=0x{:02X}, fastboot接口={})",
+                "WinUSB interface 0 connected (r=0x{:02X} w=0x{:02X}, fastboot={})",
                 read_pipe, write_pipe, canonical
             );
             set_winusb_read_timeout(winusb_handle, read_pipe);
@@ -1197,14 +1206,14 @@ mod windows_connect {
             ));
         }
 
-        debug!("接口 0 无可用读写管道，尝试关联接口");
+        debug!("interface 0 has no usable pipes; trying associated interfaces");
         for iface in 1u8..=15 {
             let mut assoc: WINUSB_INTERFACE_HANDLE = std::ptr::null_mut();
             if WinUsb_GetAssociatedInterface(winusb_handle, iface, &mut assoc) == TRUE {
                 if let Some((read_pipe, write_pipe)) = query_pipes(assoc, 0) {
                     let canonical = iface_is_fastboot(assoc, 0);
                     debug!(
-                        "WinUSB 关联接口{} 连接成功 (r=0x{:02X} w=0x{:02X}, fastboot接口={})",
+                        "WinUSB associated interface {} connected (r=0x{:02X} w=0x{:02X}, fastboot={})",
                         iface, read_pipe, write_pipe, canonical
                     );
                     set_winusb_read_timeout(assoc, read_pipe);
@@ -1217,13 +1226,13 @@ mod windows_connect {
             }
         }
 
-        debug!("未在任何接口找到可用的读写批量管道");
+        debug!("no usable bulk pipes found on any interface");
         WinUsb_Free(winusb_handle);
         CloseHandle(h);
         None
     }
 
-    /// 打开父 hub 设备（用于查询端点描述符）。
+    /// Open the parent hub device (for querying endpoint descriptors).
     unsafe fn open_parent_hub(parent_devinst: DEVINST) -> Option<HANDLE> {
         let hub_dev_info = SetupDiGetClassDevsW(
             &GUID_USB_HUB as *const GUID,
@@ -1305,7 +1314,7 @@ mod windows_connect {
         result
     }
 
-    /// 向上遍历设备树找到 USB hub 并定位匹配的 USB 连接（VID/PID），返回 `(hub 句柄, 连接号)`。
+    /// Walk up the device tree to the USB hub and locate the matching connection (VID/PID), returning `(hub, port)`.
     unsafe fn find_hub_and_connection(
         vid: u16,
         pid: u16,
@@ -1363,10 +1372,10 @@ mod windows_connect {
         Some((hub, conn))
     }
 
-    /// 通过父 hub 发现 Fastboot 接口的批量 IN/OUT 端点序号（androidusb.sys 按序号命名管道 PIPE_<NN>）。
+    /// Discover bulk IN/OUT endpoint numbers via the parent hub (androidusb.sys names pipes PIPE_<NN>).
     unsafe fn discover_endpoints(vid: u16, pid: u16, devinst: DEVINST) -> Result<(u8, u8)> {
         let (hub, conn) = find_hub_and_connection(vid, pid, devinst).ok_or_else(|| {
-            anyhow!("无法打开设备父集线器（设备可能正在重启或 USB 状态不稳定，请稍后重试）")
+            anyhow!("cannot open device parent hub (device may be rebooting or USB state unstable; retry later)")
         })?;
 
         let req = USB_DESCRIPTOR_REQUEST {
@@ -1394,7 +1403,10 @@ mod windows_connect {
         ) == FALSE
         {
             CloseHandle(hub);
-            bail!("读取配置描述符失败: 错误码 {}", GetLastError());
+            bail!(
+                "failed to read configuration descriptor: error code {}",
+                GetLastError()
+            );
         }
         CloseHandle(hub);
 
@@ -1438,12 +1450,12 @@ mod windows_connect {
             pos += b_len;
         }
         if out_index < 0 || in_index < 0 {
-            bail!("未找到 Fastboot 批量端点 (out={out_index} in={in_index})");
+            bail!("fastboot bulk endpoints not found (out={out_index} in={in_index})");
         }
         Ok((out_index as u8, in_index as u8))
     }
 
-    /// 打开某个批量端点管道：`<接口>\PIPE_<NN>`（androidusb.sys 按端点序号命名）。
+    /// Open a bulk endpoint pipe: `<iface>\PIPE_<NN>` (androidusb.sys names pipes by endpoint number).
     unsafe fn open_pipe(device_name: &str, endpoint_index: u8) -> Result<HANDLE> {
         let base = format!("{}\\PIPE_", device_name);
         let candidates = [
@@ -1468,10 +1480,10 @@ mod windows_connect {
             }
             last_err = GetLastError();
         }
-        bail!("无法打开端点管道 (错误码 {})", last_err)
+        bail!("cannot open endpoint pipes (error code {})", last_err)
     }
 
-    /// 读取 USB 字符串描述符原始字节（不含解析）。
+    /// Read raw USB string descriptor bytes (unparsed).
     unsafe fn read_usb_string_raw(hub: HANDLE, conn: u32, index: u8, lang: u16) -> Option<Vec<u8>> {
         let req = USB_DESCRIPTOR_REQUEST {
             ConnectionIndex: conn,
@@ -1514,13 +1526,15 @@ mod windows_connect {
         let b_len = data_buf[start] as usize;
         let end = (start + b_len).min(data_buf.len());
         if b_len < 2 || end <= start + 1 {
-            debug!("read_usb_string_raw index={index} lang={lang} b_len={b_len} 描述符过短");
+            debug!(
+                "read_usb_string_raw index={index} lang={lang} b_len={b_len} descriptor too short"
+            );
             return None;
         }
         Some(data_buf[start..end].to_vec())
     }
 
-    /// 从父 hub 读取指定索引的 USB 字符串描述符（序列号等）。
+    /// Read a USB string descriptor (serial, etc.) of the given index from the parent hub.
     unsafe fn read_usb_string(hub: HANDLE, conn: u32, index: u8, lang: u16) -> Option<String> {
         let data_buf = read_usb_string_raw(hub, conn, index, lang)?;
         let sd = &*(data_buf.as_ptr() as *const USB_STRING_DESCRIPTOR);
@@ -1545,7 +1559,7 @@ mod windows_connect {
         if s.is_empty() { None } else { Some(s) }
     }
 
-    /// 通过父 hub 读取 USB 设备描述符中的 iSerialNumber 字符串（与系统 fastboot 一致的权威来源）。
+    /// Read the iSerialNumber string via the parent hub (the authoritative source used by system fastboot).
     pub(crate) unsafe fn read_serial_via_hub(
         vid: u16,
         pid: u16,
@@ -1609,7 +1623,7 @@ mod windows_connect {
         None
     }
 
-    /// 当 USB 描述符序列号为空（如 fastbootd 的 gadget 描述符不含 serial）时，回退到协议层 `getvar serialno`。
+    /// When the descriptor serial is empty (e.g. fastbootd gadget descriptors omit it), fall back to `getvar serialno`.
     pub(crate) unsafe fn read_serial_via_fastboot(path: &str) -> Option<String> {
         let (vid, pid) = parse_vid_pid(path).unwrap_or((0, 0));
         let (mut client, _) = open_winusb_path(path, vid, pid)?;
@@ -1622,8 +1636,8 @@ mod windows_connect {
         result
     }
 
-    /// 枚举全部设备接口连接设备：复合设备（联发科等）的父接口背后是 usbccgp（非 WinUSB），真正的
-    /// WinUSB 接口是某个 `MI_xx` 子接口，必须走这一步拿到正确路径。只返回「标准 fastboot 接口」(FF/42/03)。
+    /// Connect by enumerating all interfaces: on composite devices (MediaTek, etc.) the parent interface is
+    /// usbccgp, not WinUSB; the real interface is an `MI_xx` child. Only standard fastboot interfaces (FF/42/03) are returned.
     unsafe fn try_connect_winusb_all(
         vid: u16,
         pid: u16,
@@ -1693,7 +1707,7 @@ mod windows_connect {
                 if dvid != vid || (pid != 0 && dpid != 0 && dpid != pid) {
                     continue;
                 }
-                debug!("[枚举] 匹配 VID/PID 的接口路径: {}", path);
+                debug!("[enum] interface path matching VID/PID: {}", path);
                 if let Some((client, true)) = open_winusb_path(&path, dvid, dpid) {
                     canonical = Some(client);
                 }
@@ -1703,11 +1717,14 @@ mod windows_connect {
         canonical
     }
 
-    /// 打开设备接口的连接回退链：
-    ///   1. `ANDROID_USB_CLASS_ID` 裸接口（WinUSB）→ 2. 枚举全部设备接口找 WinUSB 子接口（复合设备）→
-    ///   3. androidusb.sys 复合管道路径 `\\PIPE_<NN>`（最后回退）。
+    /// Connection fallback chain for a device interface:
+    ///   1. bare `ANDROID_USB_CLASS_ID` interface (WinUSB) -> 2. enumerate interfaces for a WinUSB child (composite) ->
+    ///   3. androidusb.sys composite pipe path `\\PIPE_<NN>` (last resort).
     pub(crate) unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<FastbootClient> {
-        debug!("尝试 ANDROID_USB_CLASS_ID 裸接口: {}", info.device_name);
+        debug!(
+            "trying the bare ANDROID_USB_CLASS_ID interface: {}",
+            info.device_name
+        );
         if let Some((client, true)) =
             open_winusb_path(&info.device_name, info.vendor_id, info.product_id)
         {
@@ -1715,7 +1732,7 @@ mod windows_connect {
         }
 
         debug!(
-            "ANDROID 裸接口不可用（非 WinUSB），枚举全部设备接口寻找 WinUSB 子接口 (VID={:04X} PID={:04X})",
+            "bare ANDROID interface unavailable (not WinUSB); enumerating interfaces for a WinUSB child (VID={:04X} PID={:04X})",
             info.vendor_id, info.product_id
         );
         if let Some(client) =
@@ -1724,7 +1741,7 @@ mod windows_connect {
             return Ok(client);
         }
 
-        debug!("尝试 androidusb.sys 复合管道路径");
+        debug!("trying the androidusb.sys composite pipe path");
         if let Ok((out_index, in_index)) =
             discover_endpoints(info.vendor_id, info.product_id, info.devinst)
         {
@@ -1748,11 +1765,11 @@ mod windows_connect {
         }
 
         bail!(
-            "无法打开 Fastboot 设备接口：设备已发现，但三种打开方式（ANDROID 裸接口 / WinUSB 子接口 / androidusb.sys 管道）均失败。\n\
-         常见原因：\n\
-           1) 设备未处于 Fastboot 模式；\n\
-           2) WinUSB 驱动尚未就绪（刚插拔/重启后稍候几秒再试）；\n\
-           3) 接口被其他程序占用（如原生 fastboot、ADB、刷机工具）。"
+            "cannot open the Fastboot device interface: the device was found but all three open paths (bare ANDROID / WinUSB child / androidusb.sys pipe) failed.\n\
+         Common causes:\n\
+           1) the device is not in Fastboot mode;\n\
+           2) the WinUSB driver is not ready yet (wait a few seconds after replug/reboot);\n\
+           3) the interface is held by another program (native fastboot, ADB, a flashing tool)."
         )
     }
 }

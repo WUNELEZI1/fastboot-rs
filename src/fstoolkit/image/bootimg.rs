@@ -1,14 +1,14 @@
-//! Android boot / recovery 镜像解析、解包与打包（v0~v4），零外部依赖。
+//! Android boot / recovery image parsing, unpacking and packing (v0-v4), zero dependencies.
 //!
-//! 参考 AOSP `system/tools/mkbootimg/include/bootimg/bootimg.h` 与 `mkbootimg.py`。
-//! 解析只读头与分区切片偏移，不整包驻留；同时可按 mkbootimg 语义构建镜像。
+//! Based on AOSP `system/tools/mkbootimg/include/bootimg/bootimg.h` and `mkbootimg.py`.
+//! Parsing reads only the header and slice offsets (never the whole image); images are also built mkbootimg-style.
 //!
-//! 布局要点：
-//! - v0~v2：头 1632/1648/1660 字节，补齐到 `page_size`；kernel / ramdisk / second
-//!   / recovery_dtbo / dtb 依次按页对齐。
-//! - v3/v4：头 1580/1584 字节，页大小固定 4096；kernel / ramdisk / signature
-//!   依次按页对齐；无 second / dtb / dtbo（dtb 移入 vendor_boot）。
-//! - v3/v4 的 `page_size` 不在头内，`header_version` 位于 40，cmdline 为 1536 字节。
+//! Layout notes:
+//! - v0-v2: headers of 1632/1648/1660 bytes padded to `page_size`; kernel / ramdisk / second
+//!   / recovery_dtbo / dtb follow page-aligned.
+//! - v3/v4: headers of 1580/1584 bytes, page size fixed at 4096; kernel / ramdisk / signature
+//!   follow page-aligned; no second / dtb / dtbo (dtb moved to vendor_boot).
+//! - v3/v4 have no `page_size` in the header, `header_version` sits at 40 and cmdline is 1536 bytes.
 
 use crate::fstoolkit::error::{Error, Result};
 use crate::fstoolkit::io::RandomRead;
@@ -24,7 +24,7 @@ const V3_HEADER_SIZE: u32 = 1580;
 const V4_HEADER_SIZE: u32 = 1584;
 const V3_PAGE_SIZE: u32 = 4096;
 
-/// header 版本。
+/// Header version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Version {
     V0,
@@ -42,7 +42,7 @@ impl Version {
             2 => Self::V2,
             3 => Self::V3,
             4 => Self::V4,
-            _ => return Err(Error::msg(format!("未知 boot header 版本 {v}"))),
+            _ => return Err(Error::msg(format!("unknown boot header version {v}"))),
         })
     }
 
@@ -87,14 +87,14 @@ impl std::fmt::Display for Version {
     }
 }
 
-/// 一个分区在镜像内的位置。
+/// Location of one partition inside the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Part {
     pub offset: u64,
     pub size: u64,
 }
 
-/// boot 镜像 header 解析结果。
+/// Parsed boot image header.
 #[derive(Debug, Clone)]
 pub struct BootHeader {
     pub version: Version,
@@ -105,7 +105,7 @@ pub struct BootHeader {
     pub second: Part,
     pub dtb: Part,
     pub dtbo: Part,
-    /// v4 的 AVB signature 分区。
+    /// v4 AVB signature section.
     pub signature: Part,
     pub name: String,
     pub cmdline: String,
@@ -117,13 +117,13 @@ pub struct BootHeader {
     pub tags_addr: u32,
     pub dtb_addr: u64,
     pub recovery_dtbo_offset: u64,
-    /// v0~v2 的 8 个 u32 image id；v3/v4 为空。
+    /// Eight u32 image ids for v0-v2; empty for v3/v4.
     pub id: [u32; 8],
-    /// v3/v4 的 reserved[4]。
+    /// v3/v4 reserved[4].
     pub reserved: [u32; 4],
 }
 
-/// 按分区名取原始字节：kernel / ramdisk / second / dtb / dtbo / signature。
+/// Raw bytes of a named section: kernel / ramdisk / second / dtb / dtbo / signature.
 pub const PART_NAMES: [&str; 6] = ["kernel", "ramdisk", "second", "dtb", "dtbo", "signature"];
 
 fn align_up(x: u64, a: u64) -> u64 {
@@ -141,22 +141,22 @@ fn cstr(b: &[u8]) -> String {
 fn rd32(buf: &[u8], off: usize) -> Result<u32> {
     buf.get(off..off + 4)
         .map(|s| u32::from_le_bytes(s.try_into().expect("len=4")))
-        .ok_or_else(|| Error::msg(format!("boot header 越界读取 @{off}")))
+        .ok_or_else(|| Error::msg(format!("boot header read out of bounds @{off}")))
 }
 
 fn rd64(buf: &[u8], off: usize) -> Result<u64> {
     buf.get(off..off + 8)
         .map(|s| u64::from_le_bytes(s.try_into().expect("len=8")))
-        .ok_or_else(|| Error::msg(format!("boot header 越界读取 @{off}")))
+        .ok_or_else(|| Error::msg(format!("boot header read out of bounds @{off}")))
 }
 
-/// 从头 4096 字节解析 boot header（页大小、各分区偏移）。
+/// Parse the boot header from the first 4096 bytes (page size, section offsets).
 pub fn parse_header(buf: &[u8]) -> Result<BootHeader> {
     if buf.len() < 48 {
-        return Err(Error::msg("boot 镜像头小于 48 字节"));
+        return Err(Error::msg("boot image header smaller than 48 bytes"));
     }
     if &buf[0..8] != BOOT_MAGIC {
-        return Err(Error::msg(format!("boot magic 错误: {:02X?}", &buf[0..8])));
+        return Err(Error::msg(format!("bad boot magic: {:02X?}", &buf[0..8])));
     }
     let version = Version::from_u32(rd32(buf, 40)?)?;
     if version.is_legacy() {
@@ -169,7 +169,7 @@ pub fn parse_header(buf: &[u8]) -> Result<BootHeader> {
 fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
     let page_size = rd32(buf, 36)?;
     if page_size == 0 || !page_size.is_power_of_two() {
-        return Err(Error::msg(format!("非法 page_size: {page_size}")));
+        return Err(Error::msg(format!("invalid page_size: {page_size}")));
     }
     let header_size = if version == Version::V0 {
         V0_HEADER_SIZE
@@ -194,7 +194,7 @@ fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
         let dtbo_off = if dtbo_size == 0 {
             0
         } else if dtbo_offset_field != 0 {
-            // 优先采用头内偏移（mkbootimg 写入），否则按顺序布局。
+            // Prefer in-header offsets (written by mkbootimg), else use sequential layout.
             dtbo_offset_field
         } else {
             align_up(cur, ps)
@@ -268,7 +268,7 @@ fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
 }
 
 fn parse_modern(buf: &[u8], version: Version) -> Result<BootHeader> {
-    // v3/v4：页大小固定 4096，头内无 page_size 字段。
+    // v3/v4: page size is fixed at 4096; the header has no page_size field.
     let page_size = V3_PAGE_SIZE;
     let header_size = rd32(buf, 20)?;
     let ps = page_size as u64;
@@ -332,7 +332,7 @@ fn parse_modern(buf: &[u8], version: Version) -> Result<BootHeader> {
     })
 }
 
-/// 打开 boot 镜像：读取头 4096 字节解析。
+/// Open a boot image: read the first 4096 bytes and parse.
 pub fn open<R: RandomRead + ?Sized>(io: &mut R) -> Result<BootHeader> {
     let head = io.read_at(0, 4096)?;
     parse_header(&head)
@@ -346,11 +346,11 @@ fn part_of(h: &BootHeader, name: &str) -> Result<Part> {
         "dtb" => h.dtb,
         "dtbo" => h.dtbo,
         "signature" => h.signature,
-        _ => return Err(Error::msg(format!("未知 boot 分区: {name}"))),
+        _ => return Err(Error::msg(format!("unknown boot partition: {name}"))),
     })
 }
 
-/// 按分区名取原始字节。
+/// Raw bytes of a named section.
 pub fn part<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader, name: &str) -> Result<Vec<u8>> {
     let p = part_of(h, name)?;
     if p.size == 0 {
@@ -359,7 +359,7 @@ pub fn part<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader, name: &str) -> R
     io.read_at(p.offset, p.size)
 }
 
-/// 解出 ramdisk 的 cpio 条目：读 ramdisk 分区 → 自动解压 → 解析 newc。
+/// Extract ramdisk cpio entries: read the ramdisk section -> auto-decompress -> parse newc.
 pub fn build_image(
     h: &BootHeader,
     kernel: &[u8],
@@ -371,11 +371,11 @@ pub fn build_image(
 ) -> Result<Vec<u8>> {
     let ps = h.page_size as u64;
     if ps == 0 || !h.page_size.is_power_of_two() {
-        return Err(Error::msg(format!("非法 page_size: {}", h.page_size)));
+        return Err(Error::msg(format!("invalid page_size: {}", h.page_size)));
     }
     let mut out: Vec<u8> = Vec::new();
 
-    // 头（先按最大尺寸预留，再按版本截断/补齐）
+    // header (reserve the max size, then trim/pad per version)
     let mut hb = vec![0u8; h.version.default_header_size() as usize];
     hb[0..8].copy_from_slice(BOOT_MAGIC);
     if h.version.is_legacy() {
@@ -397,7 +397,7 @@ pub fn build_image(
         put_cstr(&mut hb, 608, BOOT_EXTRA_ARGS_SIZE, &h.extra_cmdline);
         if !matches!(h.version, Version::V0) {
             put32(&mut hb, 1632, dtbo.len() as u32);
-            put64(&mut hb, 1636, 0); // 偏移由布局决定，写 0 让解析端按顺序计算
+            put64(&mut hb, 1636, 0); // offset is layout-derived; 0 lets the parser compute it sequentially
             put32(&mut hb, 1644, h.header_size);
         }
         if h.version == Version::V2 {
@@ -419,7 +419,7 @@ pub fn build_image(
         }
     }
     out.extend_from_slice(&hb);
-    // 头本身必须先补齐到 page_size，kernel 才从第一页之后开始。
+    // The header must be padded to page_size before the kernel starts on the next page.
     let head_pad = align_up(out.len() as u64, ps) as usize - out.len();
     out.resize(out.len() + head_pad, 0);
 
@@ -456,5 +456,5 @@ fn put_cstr(buf: &mut [u8], off: usize, size: usize, s: &str) {
     let b = s.as_bytes();
     let n = b.len().min(size.saturating_sub(1));
     buf[off..off + n].copy_from_slice(&b[..n]);
-    // 其余保持 0
+    // leave the rest as 0
 }
