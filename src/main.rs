@@ -747,19 +747,29 @@ fn dispatch(
             // Matches official: send the reboot, print OKAY and exit immediately without waiting for re-enumeration
             // (waiting would block scripts needlessly, and official never waits).
             let _ = orig;
-            send_no_resp(fb, &reboot_cmd(mode), start_total)?;
+            send_offline_command(fb, &reboot_cmd(mode), &reboot_label(mode), start_total)?;
         }
         // Hyphenated reboot-* forms are aliases of reboot <mode>, all generated via reboot_cmd so
         // both spellings send identical bytes (reboot-recovery previously sent
         // "reboot-recovery" instead of "reboot:recovery", diverging from reboot recovery).
         "reboot-bootloader" => {
-            // send_no_resp calls fb.close() to release the old USB handle: native fastboot closes the
+            // send_offline_command calls fb.close() to release the old USB handle: native fastboot closes the
             // transport right after reboot so the device can switch modes and re-enumerate cleanly
             // (e.g. PID 0E8D:201C -> 18D1:4EE0 in fastbootd). Keeping the handle open would occupy the port,
             // preventing re-enumeration and breaking reconnection.
-            send_no_resp(fb, &reboot_cmd("bootloader"), start_total)?;
+            send_offline_command(
+                fb,
+                &reboot_cmd("bootloader"),
+                "Rebooting into bootloader",
+                start_total,
+            )?;
         }
-        "reboot-recovery" => send_no_resp(fb, &reboot_cmd("recovery"), start_total)?,
+        "reboot-recovery" => send_offline_command(
+            fb,
+            &reboot_cmd("recovery"),
+            "Rebooting into recovery",
+            start_total,
+        )?,
         "reboot-fastboot" => {
             // Official behaviour: query is-userspace first; no reboot needed when already in fastbootd.
             if is_already_fastbootd(fb) {
@@ -772,9 +782,14 @@ fn dispatch(
                 return Ok(());
             }
             hint_reboot_to_fastboot(fb);
-            send_no_resp(fb, &reboot_cmd("fastboot"), start_total)?;
+            send_offline_command(
+                fb,
+                &reboot_cmd("fastboot"),
+                "Rebooting into fastboot",
+                start_total,
+            )?;
         }
-        "continue" => send_no_resp(fb, "continue", start_total)?,
+        "continue" => send_offline_command(fb, "continue", "Resuming boot", start_total)?,
         "set-active" | "set_active" => {
             let slot_name = rest.first().ok_or_else(|| {
                 anyhow!(
@@ -1073,7 +1088,7 @@ fn dispatch(
         "flashall" => {
             do_flashall(fb, slot, start_total, &opts)?;
             if !opts.skip_reboot {
-                let _ = fb.send_only("reboot");
+                let _ = fb.command("reboot");
             }
         }
         // update-super <super.img>: download a super image and flash the super partition (fastbootd orchestration).
@@ -1350,9 +1365,48 @@ fn run_command(
 /// printing OKAY + Finished directly. The USB connection is closed right after sending so the
 /// device can switch modes and re-enumerate cleanly (native fastboot closes the USB transport after reboot,
 /// otherwise the device cannot enter fastbootd and falls back to a normal boot).
-fn send_no_resp(fb: &mut FastbootClient, dev_cmd: &str, start_total: Instant) -> Result<()> {
+/// Send an offline-style command (reboot/reboot-*/continue) and wait for the
+/// response, matching AOSP fastboot's `RawCommand`: INFO/TEXT lines are printed,
+/// OKAY prints "OKAY"/"Finished", and a device FAIL prints "FAILED (...)" plus
+/// "fastboot: error: Command failed" with exit code 1.
+///
+/// The transport is closed afterwards so the device can switch modes and
+/// re-enumerate cleanly (native fastboot closes it right after reboot).
+fn send_offline_command(
+    fb: &mut FastbootClient,
+    dev_cmd: &str,
+    label: &str,
+    start_total: Instant,
+) -> Result<()> {
     let start_cmd = Instant::now();
-    fb.send_only(dev_cmd)?;
+    // AOSP prints the step label first and appends OKAY/FAILED at column 51.
+    step_label(label);
+    let lines = match fb.command(dev_cmd) {
+        Ok(lines) => lines,
+        Err(e) => {
+            // AOSP prints FAILED (<error>) and exits 1 when the transport dies
+            // before a response (e.g. a bootloader that drops the link on reboot).
+            fb.close();
+            eprintln!("FAILED ({e})");
+            eprintln!("fastboot: error: Command failed");
+            process::exit(1);
+        }
+    };
+    for l in &lines {
+        match l {
+            ResponseLine::Info(t) => println!("(bootloader) {t}"),
+            ResponseLine::Text(t) => println!("{t}"),
+            _ => {}
+        }
+    }
+    for l in &lines {
+        if let ResponseLine::Fail(r) = l {
+            fb.close();
+            eprintln!("{}", fail_text(r));
+            eprintln!("fastboot: error: Command failed");
+            process::exit(1);
+        }
+    }
     println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
     println!(
         "Finished. Total time: {:.3}s",
@@ -1818,6 +1872,15 @@ fn reboot_cmd(mode: &str) -> String {
     }
 }
 
+/// AOSP step label for a reboot target: "Rebooting" or "Rebooting into <target>".
+fn reboot_label(mode: &str) -> String {
+    match mode {
+        "" => "Rebooting".to_string(),
+        "fastbootd" => "Rebooting into fastboot".to_string(),
+        other => format!("Rebooting into {other}"),
+    }
+}
+
 /// Parse a partition size string (hex 0x... or decimal).
 /// Parse a size string: decimal or `0x` hex, optional `K`/`M`/`G` suffix
 /// (case-insensitive, binary multiples). Shared by CLI args and transport
@@ -2115,7 +2178,7 @@ fn do_update(
         bail!("no flashable *.img or payload.bin found in update.zip");
     }
     if !opts.skip_reboot {
-        let _ = fb.send_only("reboot");
+        let _ = fb.command("reboot");
     }
     Ok(())
 }

@@ -60,6 +60,7 @@ Options: `-w` / `-s SERIAL` / `-s tcp:HOST[:PORT]` / `-S SIZE[K|M|G]` / `--force
 | Failure output | `FAILED (remote: '...')` + `fastboot: error: Command failed` |
 | Unknown status code | `FAILED (Device sent unknown status code: MORE)` without a `remote:` wrapper |
 | `boot` | Builds the boot image host-side with mkbootimg semantics, then sends `boot:<size>:0:0` |
+| `reboot` / `reboot-*` / `continue` | Prints the step label, waits for the response, and exits 1 on `FAILED` or a dropped link (AOSP `RawCommand`) |
 | `update ZIP` | Reads `android-info.txt` for the product check, flashes each `*.img` in the zip |
 | `format[:FS[:SIZE]]` | Device-side format; falls back to a minimal self-built ext4/f2fs image |
 | `-s tcp:HOST[:PORT]` | Exchanges the bare `FB01` init message, like official TCP fastboot |

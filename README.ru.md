@@ -61,6 +61,7 @@ Android Things: stage IN_FILE | get_staged OUT_FILE
 | Вывод при ошибке | `FAILED (remote: '...')` + `fastboot: error: Command failed` |
 | Неизвестный код статуса | `FAILED (Device sent unknown status code: MORE)` без обёртки `remote:` |
 | `boot` | Собирает boot-образ на хосте по семантике mkbootimg и отправляет `boot:<size>:0:0` |
+| `reboot` / `reboot-*` / `continue` | Печатает метку шага, ждёт ответ и завершается с кодом 1 при `FAILED` или обрыве связи (AOSP `RawCommand`) |
 | `update ZIP` | Читает `android-info.txt` для проверки product и прошивает каждый `*.img` из zip |
 | `format[:FS[:SIZE]]` | format на устройстве; иначе — минимальный собственный образ ext4/f2fs |
 | `-s tcp:HOST[:PORT]` | Обменивается «голым» сообщением `FB01`, как официальный TCP fastboot |

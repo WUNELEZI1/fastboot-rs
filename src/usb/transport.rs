@@ -351,15 +351,6 @@ impl FastbootClient {
         Ok(out)
     }
 
-    /// Send a command without waiting (reboot/continue/powerdown), still attempting one read for confirmation.
-    pub fn send_only(&mut self, cmd: &str) -> Result<()> {
-        self.send_data(cmd.as_bytes())?;
-        if let Ok(resp) = self.read_raw() {
-            let _ = Self::parse_resp(&resp);
-        }
-        Ok(())
-    }
-
     /// Close the USB connection and release handles so the device re-enumerates cleanly (required after reboot).
     pub fn close(&mut self) {
         unsafe {

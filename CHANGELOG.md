@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows
   contribution templates added.
 
 ### Fixed
+- `reboot` / `reboot-*` / `continue` now wait for the response like AOSP `RawCommand`:
+  print the step label, render `OKAY`/`FAILED` at column 51, and exit 1 on failure or
+  a dropped transport. `reboot-bootloader` is byte-identical to official fastboot
+  (firmware parity improved from 6/7 to 7/7).
 - `getvar` prints OKAY payloads as `<name>: <value>` and aligns `FAILED` to column 52.
 - Unknown status codes render as `FAILED (Device sent unknown status code: MORE)` without a
   `remote:` wrapper, byte-identical to official fastboot.
