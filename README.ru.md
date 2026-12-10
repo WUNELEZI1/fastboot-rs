@@ -1,0 +1,161 @@
+# fastboot-rs
+
+**Реализация fastboot на чистом Rust для Windows — без сторонних crate'ов, без DLL, один файл.**
+
+[![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64-blue.svg)](#требования)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#зависимости)
+[![Tests](https://img.shields.io/badge/tests-31%20passing-success.svg)](#тестирование)
+
+**Языки:** [English](README.md) · [简体中文](README.zh-CN.md) · Русский
+
+---
+
+## Зачем нужен fastboot-rs
+
+Официальный `fastboot` поставляется в составе platform-tools. `fastboot-rs` — совместимая
+замена, у которой **команды, опции, текст справки и формат вывода совпадают с официальным
+инструментом дословно**, включая выравнивание по 51-й колонке и формулировку
+`FAILED (remote: '...')`. При этом:
+
+- **Один файл.** Около **458 КБ** (официальный android-tools-fastboot 34.0.4 — ~494 КБ).
+- **Без зависимостей.** Дерево зависимостей содержит только сам пакет. Вызовы Win32 объявлены
+  вручную в `src/winapi.rs` (`extern "system"`); нет каталога vendor и не нужен индекс
+  crates.io. `cargo build` полностью работает офлайн.
+- **Всё реализовано здесь.** Win32 FFI, разбор CLI, слой ошибок, кодек sparse, минимальные
+  образы ext4/f2fs, сборка boot-образа, zip/deflate и TCP-транспорт.
+
+## Команды
+
+Совпадают с официальным `fastboot --help`:
+
+```
+flashing:      update ZIP | flashall | flash PARTITION [FILENAME]
+basics:        devices [-l] | getvar NAME | reboot [bootloader]
+locking:       flashing lock|unlock|lock_critical|unlock_critical|get_unlock_ability
+advanced:      erase | format[:FS_TYPE[:SIZE]] | set_active | oem | gsi wipe|disable
+               wipe-super | create/delete/resize-logical-partition | snapshot-update
+               fetch PARTITION OUT_FILE
+boot image:    boot KERNEL [RAMDISK [SECOND]] | flash:raw PARTITION KERNEL [...]
+Android Things: stage IN_FILE | get_staged OUT_FILE
+```
+
+Опции: `-w` / `-s SERIAL` / `-s tcp:HOST[:PORT]` / `-S SIZE[K|M|G]` / `--force` /
+`--slot all|other` / `--set-active[=SLOT]` / `--skip-secondary` / `--skip-reboot` /
+`--disable-verity` / `--disable-verification` / `--fs-options` / `--unbuffered` /
+`--verbose,-v` / `--version` / `--help`, а также опции boot-образа: `--dtb / --cmdline / --base /
+--kernel-offset / --ramdisk-offset / --tags-offset / --dtb-offset / --page-size /
+--header-version / --os-version / --os-patch-level`.
+
+Вывод `--help` дословно совпадает с официальным (проверено через `diff`).
+
+## Совпадение поведения
+
+| Сценарий | Поведение |
+| --- | --- |
+| Команда устройства без устройства | Печатает `< waiting for any device >` и ждёт (Ctrl-C прерывает) |
+| `devices` без устройств | Молча, код возврата 0 |
+| Вывод прошивки | `Sending 'boot' (4096 KB)` → 51-я колонка `OKAY [  0.123s]` → `Writing 'boot'` → `Finished. Total time: 0.579s` |
+| Вывод при ошибке | `FAILED (remote: '...')` + `fastboot: error: Command failed` |
+| Неизвестный код статуса | `FAILED (Device sent unknown status code: MORE)` без обёртки `remote:` |
+| `boot` | Собирает boot-образ на хосте по семантике mkbootimg и отправляет `boot:<size>:0:0` |
+| `update ZIP` | Читает `android-info.txt` для проверки product и прошивает каждый `*.img` из zip |
+| `format[:FS[:SIZE]]` | format на устройстве; иначе — минимальный собственный образ ext4/f2fs |
+| `-s tcp:HOST[:PORT]` | Обменивается «голым» сообщением `FB01`, как официальный TCP fastboot |
+
+## Быстрый старт
+
+```bat
+fastboot-rs.exe devices
+fastboot-rs.exe flash boot boot.img
+fastboot-rs.exe -s tcp:127.0.0.1:5554 getvar product
+fastboot-rs.exe --slot all flash system system.img
+```
+
+## Архитектура
+
+| Модуль | Назначение |
+| --- | --- |
+| `src/main.rs` | Ручной разбор CLI и диспетчеризация; официальный формат вывода |
+| `src/winapi.rs` | Собственные FFI Win32 (SetupAPI / WinUSB / kernel32) с проверками раскладки при компиляции |
+| `src/usb/` | Перечисление и передача WinUSB / `androidusb.sys` (интерфейсы FF/42/03) |
+| `src/fastboot_tcp.rs` | Fastboot over TCP: «голое» рукопожатие `FB01` и 8-байтовые big-endian кадры |
+| `src/ext4.rs` | Минимальный генератор образа ext4 (запасной путь `format`) |
+| `src/fstoolkit/` | Встроенный набор инструментов (взят из [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs), MIT): sparse, bootimg, f2fs, zip/deflate |
+| `src/usb_dev_stub.rs` | Только для разработки: заглушка, позволяющая запускать логические тесты в CI |
+
+## Сборка
+
+```bash
+export RUSTUP_HOME=<workdir>/.rustup CARGO_HOME=<workdir>/.cargo
+cargo +nightly build --release --target x86_64-pc-windows-gnu   # 64 бита
+cargo +nightly build --release --target i686-pc-windows-gnu     # 32 бита
+```
+
+Бинарник импортирует только системные DLL: `kernel32`, `setupapi`, `winusb`, `cfgmgr32`, `ws2_32`.
+
+### Зависимости
+
+```console
+$ cargo tree
+fastboot-rs v0.1.0 (/workspace/fastboot-rs)
+```
+
+### Профиль release
+
+```toml
+[profile.release]
+opt-level = "s"     # 458 КБ; "z" даёт 437 КБ, "-3" около 601 КБ
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+```
+
+## Тестирование
+
+```bash
+cargo +nightly fmt --all -- --check
+cargo +nightly clippy --target x86_64-pc-windows-gnu --all-targets --offline -- -D warnings
+cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 31 тест
+```
+
+`tests/parity/` сравнивает с официальным бинарником, используя минимальный fastboot-сервер,
+точно реализующий официальное кадрирование:
+
+```bash
+python3 tests/parity/parity.py \
+    --ref  /path/to/platform-tools/fastboot \
+    --ours target/x86_64-pc-windows-gnu/release/fastboot-rs.exe \
+    --wine wine
+```
+
+Проверяется дословное совпадение текста CLI и совпадение **действий с побочными эффектами**
+(`download`, `flash`, `erase`, `boot`, `set_active`, `reboot`, логические разделы) по порядку,
+содержимому и количеству. Текущий результат: **22/22**, из них 2 помечены `XFAIL`
+(ожидаемые отличия ниже).
+
+Тестирование на реальной прошивке выполняется на QEMU + U-Boot с TCP fastboot; вывод `getvar`
+побайтно совпадает по 9 переменным. См. `docs/firmware-test-2026-12-06.md`.
+
+## Требования
+
+- Windows 10/11, x86 или x64.
+- Устройство в режиме fastboot либо TCP-эндпоинт fastboot (`-s tcp:HOST[:PORT]`).
+
+## Известные ограничения
+
+- Только Windows; транспорт `udp:` не поддерживается (явная ошибка).
+- `update` упрощён: прошивает каждый `*.img` из zip. Официальный инструмент обходит все
+  разделы и обрабатывает super / snapshot / переключение слотов, поэтому последовательность
+  действий отличается (`XFAIL`).
+- `format` записывает минимальный префикс файловой системы, созданный локально; официальный
+  вызывает `mke2fs` / `make_f2fs` из platform-tools. Действия на устройстве эквивалентны
+  (download + flash), но размер download отличается (`XFAIL`).
+- `--slot all` / `--slot other` не повторяют запросы `slot-count` / `has-slot`;
+  последовательность действий совпадает с официальной.
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).
