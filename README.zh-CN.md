@@ -1,0 +1,154 @@
+# fastboot-rs
+
+**纯 Rust 实现的 Windows fastboot —— 零第三方 crate、零外部 DLL、单文件。**
+
+[![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64-blue.svg)](#环境要求)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#依赖)
+[![Tests](https://img.shields.io/badge/tests-31%20passing-success.svg)](#测试)
+
+**语言：** [English](README.md) · 简体中文 · [Русский](README.ru.md)
+
+---
+
+## 为什么选择 fastboot-rs
+
+官方 `fastboot` 以 platform-tools 二进制形式分发。`fastboot-rs` 是可直接替换的实现，
+**命令、选项、帮助文本和输出格式与官方逐字一致**——包括第 51 列对齐和
+`FAILED (remote: '...')` 文案——同时：
+
+- **单文件**：约 **458 KB**（官方 android-tools-fastboot 34.0.4 约 494 KB）。
+- **零依赖**：依赖树只有本包自身。Win32 调用在 `src/winapi.rs` 中手写声明
+  （`extern "system"`），没有 vendor 目录，也不需要 crates.io 索引，`cargo build` 完全离线可用。
+- **端到端自研**：Win32 FFI、CLI 解析、错误层、sparse 编解码、最小 ext4/f2fs 镜像、
+  boot 镜像构建、zip/deflate 与 TCP 传输全部在本仓库内。
+
+## 命令
+
+与官方 `fastboot --help` 对齐：
+
+```
+flashing:      update ZIP | flashall | flash PARTITION [FILENAME]
+basics:        devices [-l] | getvar NAME | reboot [bootloader]
+locking:       flashing lock|unlock|lock_critical|unlock_critical|get_unlock_ability
+advanced:      erase | format[:FS_TYPE[:SIZE]] | set_active | oem | gsi wipe|disable
+               wipe-super | create/delete/resize-logical-partition | snapshot-update
+               fetch PARTITION OUT_FILE
+boot image:    boot KERNEL [RAMDISK [SECOND]] | flash:raw PARTITION KERNEL [...]
+Android Things: stage IN_FILE | get_staged OUT_FILE
+```
+
+选项：`-w` / `-s SERIAL` / `-s tcp:HOST[:PORT]` / `-S SIZE[K|M|G]` / `--force` /
+`--slot all|other` / `--set-active[=SLOT]` / `--skip-secondary` / `--skip-reboot` /
+`--disable-verity` / `--disable-verification` / `--fs-options` / `--unbuffered` /
+`--verbose,-v` / `--version` / `--help`，以及 boot 镜像相关：
+`--dtb / --cmdline / --base / --kernel-offset / --ramdisk-offset / --tags-offset /
+--dtb-offset / --page-size / --header-version / --os-version / --os-patch-level`。
+
+`--help` 输出与官方**逐字相同**（已用 `diff` 验证）。
+
+## 行为对齐
+
+| 场景 | 行为 |
+| --- | --- |
+| 无设备时执行设备命令 | 打印 `< waiting for any device >` 并持续等待（Ctrl-C 中断） |
+| `devices` 无设备 | 静默，退出码 0 |
+| 刷写输出 | `Sending 'boot' (4096 KB)` → 第 51 列 `OKAY [  0.123s]` → `Writing 'boot'` → `Finished. Total time: 0.579s` |
+| 失败输出 | `FAILED (remote: '...')` + `fastboot: error: Command failed` |
+| 未知状态码 | `FAILED (Device sent unknown status code: MORE)`（无 `remote:` 包装） |
+| `boot` | 主机侧按 mkbootimg 语义打包后发送 `boot:<size>:0:0` |
+| `update ZIP` | 读 `android-info.txt` 校验 product，按 zip 内 `*.img` 逐分区刷写 |
+| `format[:FS[:SIZE]]` | 设备端 format；不支持时回退为自研最小 ext4/f2fs 镜像 |
+| `-s tcp:HOST[:PORT]` | 先交换裸 `FB01` 初始化消息，与官方 TCP fastboot 一致 |
+
+## 快速开始
+
+```bat
+fastboot-rs.exe devices
+fastboot-rs.exe flash boot boot.img
+fastboot-rs.exe -s tcp:127.0.0.1:5554 getvar product
+fastboot-rs.exe --slot all flash system system.img
+```
+
+## 架构
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/main.rs` | 手写 CLI 解析与命令分发；官方输出格式 |
+| `src/winapi.rs` | 自写 Win32 FFI（SetupAPI / WinUSB / kernel32），含编译期布局断言 |
+| `src/usb/` | WinUSB / `androidusb.sys` 枚举与传输（FF/42/03 接口识别） |
+| `src/fastboot_tcp.rs` | Fastboot over TCP：裸 `FB01` 握手 + 8 字节大端长度帧 |
+| `src/ext4.rs` | 最小 ext4 镜像生成（`format` 回退路径） |
+| `src/fstoolkit/` | 内嵌工具链（源码吸收自 [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs)，MIT）：sparse、bootimg、f2fs format、zip/deflate |
+| `src/usb_dev_stub.rs` | 仅开发期：非 Windows 编译桩，让纯逻辑单测可在 CI 运行 |
+
+## 构建
+
+```bash
+export RUSTUP_HOME=<workdir>/.rustup CARGO_HOME=<workdir>/.cargo
+cargo +nightly build --release --target x86_64-pc-windows-gnu   # 64 位
+cargo +nightly build --release --target i686-pc-windows-gnu     # 32 位
+```
+
+产物只导入系统 DLL：`kernel32`、`setupapi`、`winusb`、`cfgmgr32`、`ws2_32`。
+
+### 依赖
+
+```console
+$ cargo tree
+fastboot-rs v0.1.0 (/workspace/fastboot-rs)
+```
+
+### release 配置
+
+```toml
+[profile.release]
+opt-level = "s"     # 458 KB；"z" 为 437 KB，"-3" 约 601 KB
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+```
+
+## 测试
+
+```bash
+cargo +nightly fmt --all -- --check
+cargo +nightly clippy --target x86_64-pc-windows-gnu --all-targets --offline -- -D warnings
+cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 31 个用例
+```
+
+`tests/parity/` 以官方二进制为基准，使用严格实现官方长度帧的最小 fastboot 服务端：
+
+```bash
+python3 tests/parity/parity.py \
+    --ref  /path/to/platform-tools/fastboot \
+    --ours target/x86_64-pc-windows-gnu/release/fastboot-rs.exe \
+    --wine wine
+```
+
+它要求 CLI 文本逐字相同，并要求**有副作用的设备动作**（`download`、`flash`、`erase`、
+`boot`、`set_active`、`reboot`、逻辑分区等）在顺序、内容和次数上一致。
+当前结果：**22/22 通过**，其中 2 项标记 `XFAIL`（预期差异见下）。
+
+真实固件测试使用 QEMU + U-Boot（TCP fastboot）；在该固件上 9 个 `getvar` 变量输出逐字节一致。
+详见 `docs/firmware-test-2026-12-06.md`。
+
+## 环境要求
+
+- Windows 10/11，x86 或 x64。
+- 处于 fastboot 模式的设备，或 TCP fastboot 端点（`-s tcp:HOST[:PORT]`）。
+
+## 已知边界
+
+- 仅支持 Windows；不支持 `udp:` 传输（明确报错）。
+- `update` 为简化实现：按 zip 内 `*.img` 逐分区刷写。官方会遍历全部分区并处理
+  super / snapshot / 槽位切换，因此动作序列存在差异（对照测试标为 `XFAIL`）。
+- `format` 写本地生成的最小文件系统前缀；官方调用 platform-tools 的 `mke2fs` /
+  `make_f2fs`。设备侧动作等价（download + flash），但 download 尺寸不同（`XFAIL`）。
+- `--slot all` / `--slot other` 不重复查询 `slot-count` / `has-slot`，动作序列与官方一致。
+
+## 许可证
+
+MIT —— 见 [LICENSE](LICENSE)。
