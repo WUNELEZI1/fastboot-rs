@@ -17,7 +17,8 @@ runner = "./scripts/run-wine.sh"
 [target.i686-pc-windows-gnu]
 runner = "./scripts/run-wine32.sh"
 
-[build]
-# 仅 Windows：默认 64 位（x86_64）。构建 32 位：
+# 这里刻意不设 [build] target：`cargo build` 默认按宿主平台构建，
+# 否则没有 Windows target 的机器会直接报 "can't find crate for `core`"。
+# 发布 Windows 产物时显式指定：
+#   cargo build --release --target x86_64-pc-windows-msvc
 #   cargo build --release --target i686-pc-windows-msvc
-target = "x86_64-pc-windows-msvc"
