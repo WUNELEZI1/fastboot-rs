@@ -2,6 +2,7 @@
 
 **Реализация fastboot на чистом Rust для Windows — без сторонних crate'ов, без DLL, один файл.**
 
+[![CI](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64-blue.svg)](#требования)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
