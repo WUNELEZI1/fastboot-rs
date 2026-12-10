@@ -1,22 +1,22 @@
-//! 自实现的轻量错误类型，替代 `anyhow` 依赖。
+//! A lightweight self-contained error type, replacing the `anyhow` dependency.
 //!
-//! 设计目标：保留 `anyhow` 的核心易用性——任意标准错误可经 `?` 透传，`bail!` / `anyhow!`
-//! 宏（定义于 crate 根 `main.rs`）按 `format!` 语法构造消息——但**不引入任何外部 crate**，
-//! 契合本项目"零 DLL / 极简依赖 / 单文件可执行"的定位。体积上比拉入 `anyhow` 整个 crate
-//! 更小，且无间接依赖。
+//! Goal: keep anyhow's core ergonomics -- any std error propagates via `?`, and the `bail!` / `anyhow!`
+//! macros (defined at the crate root in `main.rs`) build messages with `format!` -- while **introducing no external crates**,
+//! matching the project's "zero DLL / minimal deps / single executable" stance, and smaller than pulling in `anyhow`
+//! with its transitive dependencies.
 //!
-//! 注意：`Error` 自身**不**实现 `std::error::Error`，以避免与下方 blanket `From` 实现产生
-//! "为自身实现 From" 的 coherence 冲突（标准库已有 `impl<T> From<T> for T`）。消息类错误由
-//! [`Error::msg`] 构造，不经 `From<String>`。
+//! Note: `Error` deliberately does **not** implement `std::error::Error`, avoiding a coherence
+//! conflict with the blanket `From` below (std already has `impl<T> From<T> for T`). Message errors are built by
+//! [`Error::msg`], not `From<String>`.
 
 use std::fmt;
 
-/// 通用错误：包装任意实现了 `std::error::Error` 的错误，或一条由 [`Error::msg`] 构造的消息。
+/// Generic error: wraps any `std::error::Error`, or a message built by [`Error::msg`].
 pub struct Error {
     inner: Box<dyn std::error::Error + Send + Sync>,
 }
 
-/// 由消息字符串构造的简易错误（供 `bail!` / `anyhow!` 使用）。
+/// Simple message error (used by `bail!` / `anyhow!`).
 struct MsgError(String);
 
 impl fmt::Display for MsgError {
@@ -32,7 +32,7 @@ impl fmt::Debug for MsgError {
 impl std::error::Error for MsgError {}
 
 impl Error {
-    /// 由消息构造错误（等效于 `anyhow!` 宏）。
+    /// Build an error from a message (equivalent to the `anyhow!` macro).
     pub fn msg(s: impl Into<String>) -> Self {
         Error {
             inner: Box::new(MsgError(s.into())),
@@ -51,15 +51,15 @@ impl fmt::Debug for Error {
     }
 }
 
-/// 任意标准错误 -> `Error`：使 `?` 对 `io::Error` / `ParseIntError` / `SparseError` 等直接生效。
+/// Any std error -> `Error`, so `?` works for `io::Error` / `ParseIntError` / `SparseError`.
 ///
-/// 这里只保留这一条 blanket 实现（不再为 `String` / `&str` 单独实现 `From`，
-/// 否则编译器会因"上游未来可能给 `String` 实现 `std::error::Error`"而判定与本条重叠冲突）。
+/// Only this one blanket impl is kept (no separate `From` for `String` / `&str`,
+/// which would conflict once upstream possibly implements `std::error::Error` for `String`).
 impl<E: std::error::Error + Send + Sync + 'static> From<E> for Error {
     fn from(e: E) -> Self {
         Error { inner: Box::new(e) }
     }
 }
 
-/// 结果别名（替代 `anyhow::Result`）。
+/// Result alias (replaces `anyhow::Result`).
 pub type Result<T> = std::result::Result<T, Error>;

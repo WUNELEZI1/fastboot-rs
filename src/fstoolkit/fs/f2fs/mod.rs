@@ -1,4 +1,4 @@
-//! f2fs 最小镜像生成（供 `format` 使用）。
+//! Minimal f2fs image generation (used by `format`).
 
 pub mod format;
 

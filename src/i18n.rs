@@ -1,18 +1,18 @@
-//! 文案表（英文单语，对齐 AOSP fastboot 的输出与帮助文本）。
+//! Message table (English only, matching AOSP fastboot output and help text).
 //!
-//! 原版 fastboot 没有多语言支持；为保证 CLI 体验一致并压缩体积，这里只保留
-//! 英文文案。`t` 返回模板，`tr` 用 `{0}`、`{1}` 占位符做简单替换。
+//! Upstream fastboot has no i18n; to keep CLI behaviour identical and the binary small, only
+//! English is kept. `t` returns a template and `tr` substitutes `{0}`, `{1}` placeholders.
 
-/// 取文案模板（未定义的 key 返回空串）。
+/// Fetch a template (undefined keys return an empty string).
 pub fn t(key: &str) -> &'static str {
     match key {
-        // ---- 通用 ----
+        // ---- general ----
         "see_help" => "(use --help to list available commands)",
         "unknown_command" => "unknown command: {0}",
         "missing_value" => "fastboot: error: option {0} requires a value ({1})",
         "missing_arg" => "fastboot: error: {0}: missing {1}",
 
-        // ---- 参数名 ----
+        // ---- argument names ----
         "n_serial" => "serial number",
         "n_slot" => "slot",
         "n_cmdline" => "kernel cmdline",
@@ -36,7 +36,7 @@ pub fn t(key: &str) -> &'static str {
         "n_address" => "address",
         "n_zip" => "update.zip path",
 
-        // ---- 设备 ----
+        // ---- devices ----
         "wait_device" => "< waiting for any device >",
         "no_device" => "no Fastboot device found",
         "no_device_hint" => {
@@ -50,7 +50,7 @@ pub fn t(key: &str) -> &'static str {
         "device_ready" => "device ready",
         "device_gone" => "device disconnected",
 
-        // ---- 刷写/擦除 ----
+        // ---- flash/erase ----
         "erasing" => "Erasing '{0}'",
         "flashing_progress" => "Sending '{0}'",
         "sparse_limit_hint" => "Note: -S/--sparse-limit {0} is applied by splitting at that size",
@@ -87,7 +87,7 @@ pub fn t(key: &str) -> &'static str {
         "format_userdata_failed" => "Warning: format userdata failed, skipped ({0})",
         "partition_not_exist" => "Warning: partition '{0}' does not exist, skipped ({1})",
 
-        // ---- 重启 ----
+        // ---- reboot ----
         "reboot_unknown" => {
             "Warning: unknown reboot target '{0}'; the device will do a plain reboot (usually into the OS)."
         }
@@ -101,7 +101,7 @@ pub fn t(key: &str) -> &'static str {
             "The device rebooted but returned to the bootloader instead of fastbootd."
         }
 
-        // ---- 子命令参数 ----
+        // ---- subcommand arguments ----
         "flashing_unknown" => {
             "fastboot: error: unknown flashing action: {0} (expected unlock/lock/unlock_critical/lock_critical/get_unlock_ability)"
         }
@@ -113,7 +113,7 @@ pub fn t(key: &str) -> &'static str {
     }
 }
 
-/// 模板替换：`tr("key", &[a, b])` 把 `{0}`、`{1}` 换成对应参数。
+/// Template substitution: `tr("key", &[a, b])` replaces `{0}`, `{1}` with the arguments.
 pub fn tr(key: &str, args: &[&str]) -> String {
     let mut s = t(key).to_string();
     for (i, a) in args.iter().enumerate() {
@@ -122,7 +122,7 @@ pub fn tr(key: &str, args: &[&str]) -> String {
     s
 }
 
-/// 官方 fastboot 帮助文本（逐字对齐 android-tools-fastboot 34.0.4）。
+/// Official fastboot help text (word-for-word against android-tools-fastboot 34.0.4).
 pub fn help() -> &'static str {
     HELP
 }

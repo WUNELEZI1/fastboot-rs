@@ -1,6 +1,6 @@
-//! Windows USB 后端：SetupAPI 枚举 + WinUSB / androidusb.sys 传输 + Fastboot 协议。
+//! Windows USB backend: SetupAPI enumeration + WinUSB / androidusb.sys transport + Fastboot protocol.
 //!
-//! 仅支持 Windows（32/64 位），零外部 DLL：USB 走系统自带驱动。
+//! Windows only (32/64-bit), zero external DLLs: USB uses the built-in driver.
 
 #![allow(
     non_snake_case,
@@ -20,25 +20,25 @@ mod macros;
 mod enumerate;
 mod transport;
 
-/// 调试开关（对应命令行 `--debug`）。
+/// Debug switch (command-line `--debug`).
 pub(crate) static DEBUG: AtomicBool = AtomicBool::new(false);
 
-/// 开启 / 关闭调试输出。
+/// Enable / disable debug output.
 pub fn set_debug(on: bool) {
     DEBUG.store(on, Ordering::SeqCst);
 }
 
-/// 当前是否处于调试模式。
+/// Whether debug mode is active.
 pub fn is_debug() -> bool {
     DEBUG.load(Ordering::SeqCst)
 }
 
 mod windows_constants {
     use super::*;
-    /// 设备节点实例句柄（cfgmgr32 中实质为 `u32`，32 位与 64 位 Windows 均为 `u32`）。
+    /// Device node instance handle (actually a `u32` in cfgmgr32, on both 32- and 64-bit Windows).
     pub(crate) type DEVINST = u32;
 
-    /// `ANDROID_USB_CLASS_ID` —— 直接注册在该 class 下的 Fastboot 接口（如 MTK LK bootloader）。
+    /// `ANDROID_USB_CLASS_ID` -- Fastboot interfaces registered under this class (e.g. MTK LK bootloader).
     pub(crate) const ANDROID_USB_CLASS_ID: GUID = GUID {
         data1: 0xF72FE0D4,
         data2: 0xCBCB,
@@ -46,14 +46,14 @@ mod windows_constants {
         data4: [0x88, 0x14, 0x9E, 0xD6, 0x73, 0xD0, 0xDD, 0x6B],
     };
 
-    /// `GUID_DEVINTERFACE_USB_DEVICE` —— 所有 USB 设备接口（含复合设备 `MI_xx` 子接口）都注册于此，
-    /// 覆盖未挂在 `ANDROID_USB_CLASS_ID` 下的 fastbootd（如 `18D1:4EE0`）。
+    /// `GUID_DEVINTERFACE_USB_DEVICE` -- every USB interface (including `MI_xx` children) registers here,
+    /// covering fastbootd devices not under `ANDROID_USB_CLASS_ID` (e.g. `18D1:4EE0`).
     pub(crate) const GUID_USB_DEVICE: GUID = GUID_DEVINTERFACE_USB_DEVICE;
 
-    /// 枚举时使用的 `GUID_DEVINTERFACE_USB_HUB`，用于打开父 hub 查询端点与字符串描述符。
+    /// `GUID_DEVINTERFACE_USB_HUB` used in enumeration to open the parent hub for endpoints and strings.
     pub(crate) const GUID_USB_HUB: GUID = GUID_DEVINTERFACE_USB_HUB;
 
-    /// 已知会暴露 Fastboot / Android USB 接口的厂商 VID，用于枚举预过滤。
+    /// Vendor VIDs known to expose Fastboot / Android USB interfaces, used for pre-filtering.
     pub(crate) const FASTBOOT_VIDS: &[u16] = &[
         0x18D1, // Google
         0x0E8D, // MediaTek
@@ -75,12 +75,12 @@ mod windows_constants {
         0x2949, // Qualcomm (alt)
     ];
 
-    /// 枚举 Fastboot 设备接口时使用的接口类 GUID 列表（双路，均不使用 `DIGCF_ALLCLASSES`）。
+    /// Interface-class GUIDs used for enumeration (two paths, neither uses `DIGCF_ALLCLASSES`).
     pub(crate) const FASTBOOT_ENUM_GUIDS: &[&GUID] = &[&ANDROID_USB_CLASS_ID, &GUID_USB_DEVICE];
 
-    /// `DEVPKEY_Device_SerialNumber` —— Windows 设备序列号（注册表属性）。
-    /// 注意 `CM_DRP_SERIAL=0x0F` 实际对应 `CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME`，并非序列号；
-    /// 真正的序列号属性 GUID 为 `{a45c254e-df1c-4efd-8020-67d146a850e0}`、pid = 19。
+    /// `DEVPKEY_Device_SerialNumber` -- the Windows device serial (registry property).
+    /// Note `CM_DRP_SERIAL=0x0F` actually maps to `CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME`, not the serial;
+    /// the real serial property GUID is `{a45c254e-df1c-4efd-8020-67d146a850e0}` with pid = 19.
     pub(crate) const DEVPKEY_SERIAL: DEVPROPKEY = DEVPROPKEY {
         fmtid: GUID {
             data1: 0xa45c254e,

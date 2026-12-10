@@ -1,11 +1,11 @@
-//! 统一文件系统抽象：读 / 写 / 擦 / 扩展属性。
-//! 三套 FS（ext4/f2fs/erofs）实现同一组 trait，注入流程不绑定具体格式。
+//! Unified filesystem abstraction: read / write / erase / extended attributes.
+//! Three filesystems (ext4/f2fs/erofs) implement the same traits, keeping injection format-agnostic.
 
 use std::collections::BTreeMap;
 
 use crate::fstoolkit::error::Result;
 
-/// 目录项类型。
+/// Directory entry type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
@@ -19,7 +19,7 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    /// 由 POSIX mode 推导类型。
+    /// Derive the type from a POSIX mode.
     pub fn from_mode(mode: u16) -> Self {
         match mode & 0xF000 {
             0x8000 => Self::File,
@@ -34,25 +34,25 @@ impl EntryKind {
     }
 }
 
-/// 一个文件系统条目（读侧产出 / 写侧消费）。
+/// One filesystem entry (produced on read / consumed on write).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// 名称（不含路径）。
+    /// Name (without the path).
     pub name: String,
-    /// 根相对路径，例如 `system/build.prop`。根为 `""`。
+    /// Root-relative path such as `system/build.prop`; the root is `""`.
     pub path: String,
     pub kind: EntryKind,
     pub size: u64,
-    /// 完整 st_mode（含类型位 + 权限位）。
+    /// Full st_mode (type bits + permission bits).
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
     pub mtime: i64,
-    /// inode 号（若格式有）。
+    /// Inode number (when the format has one).
     pub inode: u64,
-    /// 符号链接目标（仅 Symlink）。
+    /// Symlink target (Symlink only).
     pub symlink_target: Option<String>,
-    /// 扩展属性（security.selinux 等）。
+    /// Extended attributes (security.selinux, etc.).
     pub xattrs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -73,7 +73,7 @@ impl Entry {
         }
     }
 
-    /// 取 security.selinux（去掉末尾 NUL）。
+    /// security.selinux with the trailing NUL removed.
     pub fn selinux(&self) -> Option<&[u8]> {
         self.xattrs
             .get("security.selinux")
@@ -81,34 +81,34 @@ impl Entry {
     }
 }
 
-/// 只读文件系统接口。
+/// Read-only filesystem interface.
 pub trait FsReader {
-    /// 列出目录直接子项。
+    /// List direct children of a directory.
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
-    /// 递归列出全部条目（不含根）。
+    /// Recursively list all entries (excluding the root).
     fn walk(&mut self) -> Result<Vec<Entry>>;
-    /// 读文件原始字节。
+    /// Raw file bytes.
     fn read(&mut self, path: &str) -> Result<Vec<u8>>;
-    /// 查询单个条目元数据。
+    /// Metadata of a single entry.
     fn stat(&mut self, path: &str) -> Result<Entry>;
-    /// 读取指定扩展属性。
+    /// Read a specific extended attribute.
     fn xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>>;
-    /// 文件系统类型名。
+    /// Filesystem type name.
     fn kind(&self) -> &'static str;
 }
 
-/// 写侧输入节点：路径 + 内容来源。
+/// Write-side input node: path plus content source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
-    /// 字节内容。
+    /// Byte content.
     Inline(Vec<u8>),
-    /// 从宿主文件读取（避免整树驻留内存）。
+    /// Read from a host file (avoids keeping the whole tree in memory).
     HostFile(std::path::PathBuf),
-    /// 空（目录 / 符号链接）。
+    /// Empty (directories / symlinks).
     None,
 }
 
-/// 写侧节点。
+/// Write-side node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub entry: Entry,
@@ -152,23 +152,23 @@ impl Node {
     }
 }
 
-/// 只写文件系统接口（从节点树构建镜像）。
+/// Write-only filesystem interface (builds an image from a node tree).
 pub trait FsWriter {
-    /// 把节点树写入 `out`，目标分区总大小 `total_size`。
+    /// Write the node tree into `out` with a target partition size of `total_size`.
     fn build(
         &mut self,
         nodes: &[Node],
         total_size: u64,
         out: &mut dyn std::io::Write,
     ) -> Result<()>;
-    /// 文件系统类型名。
+    /// Filesystem type name.
     fn kind(&self) -> &'static str;
 }
 
-/// 擦除 / 格式化接口。
+/// Erase / format interface.
 pub trait FsEraser {
-    /// 格式化出空镜像并写入 `out`。
+    /// Format an empty image and write it to `out`.
     fn format(&mut self, total_size: u64, out: &mut dyn std::io::Write) -> Result<()>;
-    /// 类型名。
+    /// Type name.
     fn kind(&self) -> &'static str;
 }

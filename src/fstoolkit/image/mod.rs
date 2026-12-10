@@ -1,4 +1,4 @@
-//! 镜像层：sparse 编解码 / boot 镜像构建。
+//! Image layer: sparse codec / boot image builder.
 
 pub mod bootimg;
 pub mod sparse;

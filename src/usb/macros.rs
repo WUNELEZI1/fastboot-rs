@@ -1,9 +1,9 @@
-//! 内部 `debug!` 宏：`--debug` 开启时输出诊断到 stderr，不影响 stdout 的协议输出。
+//! Internal `debug!` macro: with `--debug`, diagnostics go to stderr and never pollute protocol output on stdout.
 
 macro_rules! debug {
     ($($arg:tt)*) => {
         if crate::usb::is_debug() {
-            eprintln!("[调试] {}", format_args!($($arg)*));
+            eprintln!("[debug] {}", format_args!($($arg)*));
         }
     };
 }
