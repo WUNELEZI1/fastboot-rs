@@ -59,6 +59,7 @@ Android Things: stage IN_FILE | get_staged OUT_FILE
 | 失败输出 | `FAILED (remote: '...')` + `fastboot: error: Command failed` |
 | 未知状态码 | `FAILED (Device sent unknown status code: MORE)`（无 `remote:` 包装） |
 | `boot` | 主机侧按 mkbootimg 语义打包后发送 `boot:<size>:0:0` |
+| `reboot` / `reboot-*` / `continue` | 打印步骤标签并等待响应，`FAILED` 或连接断开时退出码 1（AOSP `RawCommand`） |
 | `update ZIP` | 读 `android-info.txt` 校验 product，按 zip 内 `*.img` 逐分区刷写 |
 | `format[:FS[:SIZE]]` | 设备端 format；不支持时回退为自研最小 ext4/f2fs 镜像 |
 | `-s tcp:HOST[:PORT]` | 先交换裸 `FB01` 初始化消息，与官方 TCP fastboot 一致 |

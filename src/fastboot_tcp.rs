@@ -123,7 +123,8 @@ impl TcpFastboot {
     /// Read one complete response frame (payload verbatim, possibly with a trailing NUL).
     pub fn read_response(&mut self) -> Result<Vec<u8>> {
         let mut len_buf = [0u8; 8];
-        self.read_exact_retry(&mut len_buf)?;
+        self.read_exact_retry(&mut len_buf)
+            .map_err(|e| Error::msg(format!("failed to read message length: {e}")))?;
         let len = u64::from_be_bytes(len_buf);
         // Compare in the u64 domain: on 32-bit targets `len as usize` truncates >4 GiB to a small value,
         // bypassing the check and desynchronising lengths.
@@ -133,7 +134,8 @@ impl TcpFastboot {
             )));
         }
         let mut payload = vec![0u8; len as usize];
-        self.read_exact_retry(&mut payload)?;
+        self.read_exact_retry(&mut payload)
+            .map_err(|e| Error::msg(format!("failed to read message body: {e}")))?;
         Ok(payload)
     }
 
@@ -144,11 +146,7 @@ impl TcpFastboot {
         while got < buf.len() {
             match self.stream.read(&mut buf[got..]) {
                 Ok(0) => {
-                    return Err(Error::msg(if got == 0 {
-                        "TCP connection closed by peer"
-                    } else {
-                        "TCP connection closed mid-frame"
-                    }));
+                    return Err(Error::msg("connection closed"));
                 }
                 Ok(n) => {
                     got += n;
@@ -162,7 +160,7 @@ impl TcpFastboot {
                 {
                     idle += 1;
                     if idle > MAX_IDLE_ROUNDS {
-                        return Err(Error::msg("TCP read timed out (device not responding)"));
+                        return Err(Error::msg("timed out"));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}

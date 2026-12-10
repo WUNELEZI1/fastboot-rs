@@ -61,11 +61,18 @@ USB fastboot 接口，也没有 TCP fastboot 监听。所以无法直接用它�
 这个 bug 之前的假服务端 parity 测试没发现，因为假服务端用 `INFO` 而非 OKAY data
 返回变量值；**真实固件才暴露出来**——这正是做真实固件测试的价值。
 
-### 4.2 已知差异（未修，设计取舍）
+### 4.2 reboot 行为（已对齐 AOSP，2026-12-10）
 
-`reboot-bootloader`：U-Boot 会回 `FAILED (Cannot set reboot flag)`，官方读响应并报错；
-fastboot-rs 的 `send_no_resp` 刻意不读响应（真机 reboot 后连接会断开，等响应必然超时）。
-这是为真实设备 reboot 语义做的取舍，不为一个会回 FAILED 的固件改通用逻辑。
+早期实现为了规避真机 reboot 后连接断开，采用「只发送、不等待响应」的策略，导致 U-Boot 的
+`FAILED (Cannot set reboot flag)` 被吞掉。现已改为与 AOSP `RawCommand` 一致：
+
+- 先打印步骤标签（`Rebooting` / `Rebooting into bootloader` 等），再等待响应；
+- `OKAY` → 打印 `OKAY [ x.xxxs]` 与 `Finished. Total time: ...`；
+- 设备回 `FAILED (...)` → 原样打印并附加 `fastboot: error: Command failed`，退出码 1；
+- 传输在响应前断开（如 U-Boot 的 `reboot` 直接断链）→ 打印
+  `FAILED (failed to read message length: connection closed)` 并退出 1，与官方逐字节一致。
+
+复测结果：`reboot-bootloader` 由「不一致」变为**逐字节一致**，固件对照由 6/7 提升到 **7/7**。
 
 ## 5. 复现方式
 

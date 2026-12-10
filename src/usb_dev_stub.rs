@@ -77,10 +77,6 @@ impl WinUsbFastbootClient {
         Err(unsupported())
     }
 
-    pub fn send_only(&mut self, _cmd: &str) -> Result<()> {
-        Err(unsupported())
-    }
-
     pub fn close(&mut self) {}
 
     pub fn get_var(&mut self, _name: &str) -> Result<String> {
