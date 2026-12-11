@@ -89,6 +89,12 @@ fastboot-rs.exe --slot all flash system system.img
 
 ```bash
 export RUSTUP_HOME=<workdir>/.rustup CARGO_HOME=<workdir>/.cargo
+
+# 正式发布（MSVC，无需 MinGW 工具链）
+cargo +nightly build --release --target x86_64-pc-windows-msvc
+cargo +nightly build --release --target i686-pc-windows-msvc
+
+# GNU 目标，仅用于在 Linux 下通过 wine 跑测试
 cargo +nightly build --release --target x86_64-pc-windows-gnu   # 64 位
 cargo +nightly build --release --target i686-pc-windows-gnu     # 32 位
 ```
