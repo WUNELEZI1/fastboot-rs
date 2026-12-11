@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   contribution templates added.
 
 ### Fixed
+- `cargo build` no longer fails on hosts without the MSVC target: the committed
+  `[build] target` pin is gone, and Windows releases use an explicit `--target`.
 - `reboot` / `reboot-*` / `continue` now wait for the response like AOSP `RawCommand`:
   print the step label, render `OKAY`/`FAILED` at column 51, and exit 1 on failure or
   a dropped transport. `reboot-bootloader` is byte-identical to official fastboot

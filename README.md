@@ -90,6 +90,12 @@ fastboot-rs.exe --slot all flash system system.img
 
 ```bash
 export RUSTUP_HOME=<workdir>/.rustup CARGO_HOME=<workdir>/.cargo
+
+# Release targets (MSVC; no MinGW toolchain needed)
+cargo +nightly build --release --target x86_64-pc-windows-msvc
+cargo +nightly build --release --target i686-pc-windows-msvc
+
+# GNU targets, only used to run the test suite under wine from Linux
 cargo +nightly build --release --target x86_64-pc-windows-gnu   # 64-bit
 cargo +nightly build --release --target i686-pc-windows-gnu     # 32-bit
 ```
