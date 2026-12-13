@@ -30,6 +30,7 @@ mod ext4;
 mod fastboot_tcp;
 mod fstoolkit;
 mod i18n;
+mod log;
 #[cfg(windows)]
 mod usb;
 #[cfg(not(windows))]
@@ -57,10 +58,16 @@ enum CmdOutcome {
 }
 
 fn main() {
+    // Pre-scan argv: `-d` must take effect even when parsing itself fails.
+    crate::log::init(std::env::args().any(|a| a == "-d" || a == "--debug"));
     process::exit(match run() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("fastboot: error: {e}");
+            if crate::log::color_enabled() {
+                eprintln!("{} fastboot: error: {e}", crate::log::red("✗"));
+            } else {
+                eprintln!("fastboot: error: {e}");
+            }
             1
         }
     });
@@ -72,7 +79,7 @@ fn run() -> Result<i32> {
     // ---------- parse global options and positional args ----------
     let mut serial: Option<String> = None;
     let mut slot: Option<String> = None;
-    let mut debug = false;
+    let mut _debug = false;
     let mut wipe = false;
     let mut help = false;
     let mut version = false;
@@ -108,7 +115,7 @@ fn run() -> Result<i32> {
             wipe = true;
             i += 1;
         } else if a == "-v" || a == "--debug" {
-            debug = true;
+            _debug = true;
             i += 1;
         } else if a == "-h" || a == "--help" {
             help = true;
@@ -352,7 +359,7 @@ fn run() -> Result<i32> {
         }
     }
 
-    usb::set_debug(debug);
+    usb::set_debug(_debug);
 
     let mut fb = connect_fastboot(&serial)?;
 
@@ -706,7 +713,13 @@ fn dispatch(
             let start = Instant::now();
             match fb.format_partition(&target, fs_type, size_override) {
                 Ok(()) => {
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -735,7 +748,13 @@ fn dispatch(
             if matches!(mode, "fastboot" | "fastbootd") {
                 if is_already_fastbootd(fb) {
                     let start_cmd = Instant::now();
-                    println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start_cmd.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -774,7 +793,13 @@ fn dispatch(
             // Official behaviour: query is-userspace first; no reboot needed when already in fastbootd.
             if is_already_fastbootd(fb) {
                 let start_cmd = Instant::now();
-                println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!(
+                    "{}",
+                    crate::log::green(&format!(
+                        "OKAY [{:7.3}s]",
+                        start_cmd.elapsed().as_secs_f64()
+                    ))
+                );
                 println!(
                     "Finished. Total time: {:.3}s",
                     start_total.elapsed().as_secs_f64()
@@ -918,7 +943,13 @@ fn dispatch(
             let start = Instant::now();
             match fb.create_logical_partition(&target, size) {
                 Ok(()) => {
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -991,7 +1022,13 @@ fn dispatch(
             let start = Instant::now();
             match fb.download(&data, None) {
                 Ok(()) => {
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1028,7 +1065,13 @@ fn dispatch(
             match fb.get_staged_to_file(&mut f) {
                 Ok(size) => {
                     println!("Got staged ({size} bytes) to {out_file:?}");
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1070,7 +1113,13 @@ fn dispatch(
             match fb.upload_to_file(&target, &mut f) {
                 Ok(size) => {
                     println!("Uploaded {target} ({size} bytes) to {out_file:?}");
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1116,7 +1165,13 @@ fn dispatch(
             let start = Instant::now();
             match fb.run_cmd_check("wipe-super") {
                 Ok(()) => {
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1148,7 +1203,13 @@ fn dispatch(
             let start = Instant::now();
             match fb.update_super(&data) {
                 Ok(()) => {
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1170,7 +1231,13 @@ fn dispatch(
             match rest.first().map(|s| s.as_str()) {
                 Some("disable") => match fb.run_cmd_check("gsi:disable") {
                     Ok(()) => {
-                        println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                        println!(
+                            "{}",
+                            crate::log::green(&format!(
+                                "OKAY [{:7.3}s]",
+                                start.elapsed().as_secs_f64()
+                            ))
+                        );
                         println!(
                             "Finished. Total time: {:.3}s",
                             start_total.elapsed().as_secs_f64()
@@ -1184,7 +1251,13 @@ fn dispatch(
                 },
                 Some("wipe") => match fb.gsi_wipe() {
                     Ok(()) => {
-                        println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                        println!(
+                            "{}",
+                            crate::log::green(&format!(
+                                "OKAY [{:7.3}s]",
+                                start.elapsed().as_secs_f64()
+                            ))
+                        );
                         println!(
                             "Finished. Total time: {:.3}s",
                             start_total.elapsed().as_secs_f64()
@@ -1214,7 +1287,13 @@ fn dispatch(
                     );
                     match fb.run_cmd_check(&cmd) {
                         Ok(()) => {
-                            println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                            println!(
+                                "{}",
+                                crate::log::green(&format!(
+                                    "OKAY [{:7.3}s]",
+                                    start.elapsed().as_secs_f64()
+                                ))
+                            );
                             println!(
                                 "Finished. Total time: {:.3}s",
                                 start_total.elapsed().as_secs_f64()
@@ -1236,7 +1315,13 @@ fn dispatch(
                     })?;
                     match fb.gsi(&data) {
                         Ok(()) => {
-                            println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                            println!(
+                                "{}",
+                                crate::log::green(&format!(
+                                    "OKAY [{:7.3}s]",
+                                    start.elapsed().as_secs_f64()
+                                ))
+                            );
                             println!(
                                 "Finished. Total time: {:.3}s",
                                 start_total.elapsed().as_secs_f64()
@@ -1266,7 +1351,13 @@ fn dispatch(
             let start = Instant::now();
             match fb.snapshot_update(action) {
                 Ok(()) => {
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1298,7 +1389,13 @@ fn dispatch(
             let start = Instant::now();
             match fb.signature(&data) {
                 Ok(()) => {
-                    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+                    println!(
+                        "{}",
+                        crate::log::green(&format!(
+                            "OKAY [{:7.3}s]",
+                            start.elapsed().as_secs_f64()
+                        ))
+                    );
                     println!(
                         "Finished. Total time: {:.3}s",
                         start_total.elapsed().as_secs_f64()
@@ -1353,7 +1450,13 @@ fn run_command(
             return Ok(CmdOutcome::Fail(Some(r.clone())));
         }
     }
-    println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
+    println!(
+        "{}",
+        crate::log::green(&format!(
+            "OKAY [{:7.3}s]",
+            start_cmd.elapsed().as_secs_f64()
+        ))
+    );
     println!(
         "Finished. Total time: {:.3}s",
         start_total.elapsed().as_secs_f64()
@@ -1407,7 +1510,13 @@ fn send_offline_command(
             process::exit(1);
         }
     }
-    println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
+    println!(
+        "{}",
+        crate::log::green(&format!(
+            "OKAY [{:7.3}s]",
+            start_cmd.elapsed().as_secs_f64()
+        ))
+    );
     println!(
         "Finished. Total time: {:.3}s",
         start_total.elapsed().as_secs_f64()
@@ -1636,7 +1745,13 @@ fn do_flashall(
         let start_cmd = Instant::now();
         match fb.update_super(&data) {
             Ok(()) => {
-                println!("OKAY [{:7.3}s]", start_cmd.elapsed().as_secs_f64());
+                println!(
+                    "{}",
+                    crate::log::green(&format!(
+                        "OKAY [{:7.3}s]",
+                        start_cmd.elapsed().as_secs_f64()
+                    ))
+                );
                 println!(
                     "Finished. Total time: {:.3}s",
                     start_total.elapsed().as_secs_f64()
@@ -1751,7 +1866,10 @@ fn do_wipe(fb: &mut FastbootClient, start_total: Instant) -> Result<()> {
     let start = Instant::now();
     match fb.format_partition("userdata", None, None) {
         Ok(()) => {
-            println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+            println!(
+                "{}",
+                crate::log::green(&format!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64()))
+            );
             println!(
                 "Finished. Total time: {:.3}s",
                 start_total.elapsed().as_secs_f64()
@@ -2205,7 +2323,10 @@ fn step_label(text: &str) {
 
 /// Print `OKAY [  x.xxxs]` and a newline.
 fn step_okay(start: Instant) {
-    println!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64());
+    println!(
+        "{}",
+        crate::log::green(&format!("OKAY [{:7.3}s]", start.elapsed().as_secs_f64()))
+    );
 }
 
 /// Print `FAILED (reason)` and a newline.
