@@ -108,6 +108,7 @@ impl TcpFastboot {
 
     /// Send a message (command or data) with an 8-byte big-endian length prefix.
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
+        crate::trace!("-> {} bytes", data.len());
         self.send_frame(data)
     }
 
@@ -136,6 +137,7 @@ impl TcpFastboot {
         let mut payload = vec![0u8; len as usize];
         self.read_exact_retry(&mut payload)
             .map_err(|e| Error::msg(format!("failed to read message body: {e}")))?;
+        crate::trace!("<- {} bytes", payload.len());
         Ok(payload)
     }
 

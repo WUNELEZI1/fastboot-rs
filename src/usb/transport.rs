@@ -197,6 +197,9 @@ impl FastbootClient {
     // ---- low-level USB communication ----
 
     fn send_data(&mut self, data: &[u8]) -> Result<()> {
+        if crate::usb::is_debug() {
+            crate::trace!("usb write {} bytes", data.len());
+        }
         unsafe {
             match &mut self.transport {
                 Transport::Composite { write_pipe, .. } => {
