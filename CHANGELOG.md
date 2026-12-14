@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [0.1.2] - 2026-12-12
 
 ### Changed
+- `main.rs` split by responsibility with no behaviour change: `commands.rs` (subcommand dispatch
+  and `flashall`/`update`/`-w`), `flash.rs` (flashing primitives and partition helpers),
+  `device.rs` (discovery/connection), `boot_image.rs` (`flash:raw` header assembly) and `ui.rs`
+  (AOSP output helpers). `i18n::t`/`tr` renamed to `i18n::text`/`text_args`. `--help` output is
+  byte-identical.
 - All source comments and diagnostics translated to English.
 - README rewritten in English with Simplified Chinese and Russian translations; CI and
   contribution templates added.

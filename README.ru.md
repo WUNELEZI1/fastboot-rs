@@ -79,7 +79,12 @@ fastboot-rs.exe --slot all flash system system.img
 
 | Модуль | Назначение |
 | --- | --- |
-| `src/main.rs` | Ручной разбор CLI и диспетчеризация; официальный формат вывода |
+| `src/main.rs` | Точка входа, ручной разбор CLI и маршрутизация верхнего уровня |
+| `src/commands.rs` | Диспетчеризация подкоманд и высокоуровневые сценарии (`flashall`, `update`, `-w`) |
+| `src/flash.rs` | Примитивы прошивки, разрешение слотов/разделов, `parse_size`, правка флагов vbmeta |
+| `src/device.rs` | Перечисление и подключение устройств (USB, `tcp:`/`udp:`) |
+| `src/boot_image.rs` | Сборка boot-образа для `flash:raw` и кодирование версии/уровня патча ОС |
+| `src/ui.rs` | Вспомогатели вывода в стиле AOSP (статус в колонке 51, формат `FAILED`) |
 | `src/winapi.rs` | Собственные FFI Win32 (SetupAPI / WinUSB / kernel32) с проверками раскладки при компиляции |
 | `src/usb/` | Перечисление и передача WinUSB / `androidusb.sys` (интерфейсы FF/42/03) |
 | `src/fastboot_tcp.rs` | Fastboot over TCP: «голое» рукопожатие `FB01` и 8-байтовые big-endian кадры |
