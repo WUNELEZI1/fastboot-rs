@@ -78,7 +78,12 @@ fastboot-rs.exe --slot all flash system system.img
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Hand-written CLI parsing and dispatch; official output formatting |
+| `src/main.rs` | Entry point, hand-written CLI parsing and top-level routing |
+| `src/commands.rs` | Per-subcommand dispatch and the high-level flows (`flashall`, `update`, `-w`) |
+| `src/flash.rs` | Flashing primitives, slot/partition resolution, `parse_size`, vbmeta flag patching |
+| `src/device.rs` | Device enumeration and connection (USB, `tcp:`/`udp:` specs) |
+| `src/boot_image.rs` | Boot image assembly for `flash:raw` and OS version/patch encoders |
+| `src/ui.rs` | AOSP-compatible output helpers (column-51 status, `FAILED` formatting) |
 | `src/winapi.rs` | Self-declared Win32 FFI (SetupAPI / WinUSB / kernel32) with compile-time layout assertions |
 | `src/usb/` | WinUSB / `androidusb.sys` enumeration and transfers (FF/42/03 interface detection) |
 | `src/fastboot_tcp.rs` | Fastboot over TCP: bare `FB01` handshake plus 8-byte big-endian length frames |

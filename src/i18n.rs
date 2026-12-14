@@ -1,10 +1,10 @@
 //! Message table (English only, matching AOSP fastboot output and help text).
 //!
 //! Upstream fastboot has no i18n; to keep CLI behaviour identical and the binary small, only
-//! English is kept. `t` returns a template and `tr` substitutes `{0}`, `{1}` placeholders.
+//! English is kept. `text` returns a template and `text_args` substitutes `{0}`, `{1}` placeholders.
 
 /// Fetch a template (undefined keys return an empty string).
-pub fn t(key: &str) -> &'static str {
+pub fn text(key: &str) -> &'static str {
     match key {
         // ---- general ----
         "see_help" => "(use --help to list available commands)",
@@ -114,8 +114,8 @@ pub fn t(key: &str) -> &'static str {
 }
 
 /// Template substitution: `tr("key", &[a, b])` replaces `{0}`, `{1}` with the arguments.
-pub fn tr(key: &str, args: &[&str]) -> String {
-    let mut s = t(key).to_string();
+pub fn text_args(key: &str, args: &[&str]) -> String {
+    let mut s = text(key).to_string();
     for (i, a) in args.iter().enumerate() {
         s = s.replace(&format!("{{{i}}}"), a);
     }

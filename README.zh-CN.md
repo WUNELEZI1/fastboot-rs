@@ -77,7 +77,12 @@ fastboot-rs.exe --slot all flash system system.img
 
 | 模块 | 职责 |
 | --- | --- |
-| `src/main.rs` | 手写 CLI 解析与命令分发；官方输出格式 |
+| `src/main.rs` | 程序入口、手写 CLI 解析与顶层路由 |
+| `src/commands.rs` | 各子命令分派及高层流程（`flashall`、`update`、`-w`） |
+| `src/flash.rs` | 刷写原语、slot/分区解析、`parse_size`、vbmeta 标志位修补 |
+| `src/device.rs` | 设备枚举与连接（USB、`tcp:`/`udp:` 规格） |
+| `src/boot_image.rs` | `flash:raw` 的 boot 镜像组装与 OS 版本/补丁字段编码 |
+| `src/ui.rs` | 与 AOSP 一致的输出辅助（第 51 列状态、`FAILED` 格式） |
 | `src/winapi.rs` | 自写 Win32 FFI（SetupAPI / WinUSB / kernel32），含编译期布局断言 |
 | `src/usb/` | WinUSB / `androidusb.sys` 枚举与传输（FF/42/03 接口识别） |
 | `src/fastboot_tcp.rs` | Fastboot over TCP：裸 `FB01` 握手 + 8 字节大端长度帧 |
