@@ -55,8 +55,8 @@ const VOLUME_LABEL: &[u8] = b"fastboot-rs";
 /// `partition_size`: partition size in bytes, used only for a minimum sanity check (must fit the structure area).
 pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
     // With 4096-byte blocks, one block group's metadata occupies exactly 21 blocks (84KB):
-    //   block 0      : superblock（@1024）
-    //   block 1      : Group Descriptor Table（GDT）
+    //   block 0      : superblock (@1024)
+    //   block 1      : Group Descriptor Table (GDT)
     //   block 2      : block bitmap
     //   block 3      : inode bitmap
     //   block 4..19  : inode table (16 blocks)
@@ -256,7 +256,7 @@ pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
         image[byte_idx] |= 1 << bit_idx;
     }
     // Bits beyond the group boundary ([total_blocks, s_blocks_per_group)) must be 1 or e2fsck reports
-    // "Padding at end of block bitmap is not set"。
+    // "Padding at end of block bitmap is not set".
     for i in total_blocks as usize..BLOCKS_PER_GROUP as usize {
         let byte_idx = block_bitmap_start + i / 8;
         let bit_idx = i % 8;

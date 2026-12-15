@@ -126,7 +126,7 @@ pub(crate) fn resolve_image(
 ///   + algorithm_type(u32)@28 + u64 offset fields@32..112 + rollback_index(u64)@112
 ///   + **flags(u32)@120** + reserved0[4]@124 + release_string@128 ...
 ///
-/// bit0 = HASHTREE_DISABLED（disable verity），bit1 = VERIFICATION_DISABLED（disable verification）。
+/// bit0 = HASHTREE_DISABLED (disable verity), bit1 = VERIFICATION_DISABLED (disable verification).
 pub(crate) fn maybe_rewrite_vbmeta(
     mut data: Vec<u8>,
     disable_verity: bool,
