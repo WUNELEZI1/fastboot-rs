@@ -15,6 +15,9 @@ use crate::fstoolkit::image::sparse::Crc32;
 // bitstream reader (LSB first)
 // ---------------------------------------------------------------------------
 
+mod gzip;
+pub use gzip::{gzip_compress, gzip_decompress};
+
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -306,81 +309,6 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Inflate gzip data (RFC 1952) with multi-member concatenation and CRC32/ISIZE checks.
-pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
-    let mut br = BitReader::new(data);
-    let mut out = Vec::new();
-
-    while br.pos < data.len() {
-        // header: ID1 ID2 CM FLG MTIME(4) XFL OS
-        let hdr = br.read_bytes(10)?;
-        if hdr[0] != 0x1F || hdr[1] != 0x8B {
-            return Err(Error::msg("gzip: bad magic"));
-        }
-        if hdr[2] != 8 {
-            return Err(Error::msg(format!(
-                "gzip: unsupported compression method {}",
-                hdr[2]
-            )));
-        }
-        let flg = hdr[3];
-        if flg & 0xE0 != 0 {
-            return Err(Error::msg("gzip: reserved flag bits set"));
-        }
-        // FEXTRA
-        if flg & 0x04 != 0 {
-            let xlen = br.read_bytes(2)?;
-            let n = u16::from_le_bytes([xlen[0], xlen[1]]) as usize;
-            br.read_bytes(n)?;
-        }
-        // FNAME
-        if flg & 0x08 != 0 {
-            while br.get_bit_bytes()? != 0 {}
-        }
-        // FCOMMENT
-        if flg & 0x10 != 0 {
-            while br.get_bit_bytes()? != 0 {}
-        }
-        // FHCRC
-        if flg & 0x02 != 0 {
-            let hc = br.read_bytes(2)?;
-            let _ = u16::from_le_bytes([hc[0], hc[1]]); // header CRC16 covers only the low 16 bits; skipped
-        }
-
-        let member = inflate_stream(&mut br)?;
-        br.align_byte();
-
-        let trailer = br.read_bytes(8)?;
-        let want_crc = u32::from_le_bytes(trailer[0..4].try_into().expect("len=8"));
-        let want_size = u32::from_le_bytes(trailer[4..8].try_into().expect("len=8"));
-        let mut crc = Crc32::new();
-        crc.feed(&member);
-        if crc.finalize() != want_crc {
-            return Err(Error::msg("gzip: CRC32 check failed"));
-        }
-        if (member.len() as u32) != want_size {
-            return Err(Error::msg("gzip: ISIZE check failed"));
-        }
-        out.extend_from_slice(&member);
-    }
-
-    if out.is_empty() && data.is_empty() {
-        return Err(Error::msg("gzip: empty data"));
-    }
-    Ok(out)
-}
-
-impl<'a> BitReader<'a> {
-    /// Read one integer byte (used for NUL-terminated FNAME/FCOMMENT scanning).
-    fn get_bit_bytes(&mut self) -> Result<u8> {
-        self.get_bits(8).map(|v| v as u8)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// compression: fixed Huffman + LZ77 hash chain (RFC 1951 §3.2.6)
-// ---------------------------------------------------------------------------
-
-/// LSB-first bit writer (matches DEFLATE byte packing order).
 struct BitWriter {
     out: Vec<u8>,
     acc: u64,
@@ -543,108 +471,5 @@ pub fn deflate_compress(data: &[u8]) -> Vec<u8> {
 }
 
 /// gzip container compression (RFC 1952, single member, no filename/comment).
-pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF];
-    out.extend_from_slice(&deflate_compress(data));
-    let mut crc = Crc32::new();
-    crc.feed(data);
-    out.extend_from_slice(&crc.finalize().to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stored_block() {
-        // BFINAL=1, BTYPE=00, LEN=5, NLEN=~5, "hello"
-        let data = [0x01, 0x05, 0x00, 0xFA, 0xFF, b'h', b'e', b'l', b'l', b'o'];
-        assert_eq!(inflate(&data).unwrap(), b"hello");
-    }
-
-    #[test]
-    fn deflate_fixed_huffman() {
-        // zlib.compressobj(wbits=-15) output (fixed Huffman) for "hello hello hello world"
-        let raw_def: &[u8] = &[
-            0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x22, 0xcb, 0xf3, 0x8b, 0x72, 0x52,
-            0x00,
-        ];
-        let got = inflate(raw_def).unwrap();
-        assert_eq!(&got, b"hello hello hello world");
-    }
-
-    #[test]
-    fn deflate_dynamic_huffman() {
-        // zlib level=6 output (dynamic Huffman) for a sentence repeated 8 times
-        let raw_def: &[u8] = &[
-            0x0b, 0xc9, 0x48, 0x55, 0x28, 0x2c, 0xcd, 0x4c, 0xce, 0x56, 0x48, 0x2a, 0xca, 0x2f,
-            0xcf, 0x53, 0x48, 0xcb, 0xaf, 0x50, 0xc8, 0x2a, 0xcd, 0x2d, 0x28, 0x56, 0xc8, 0x2f,
-            0x4b, 0x2d, 0x52, 0x28, 0x01, 0x4a, 0xe7, 0x24, 0x56, 0x55, 0x2a, 0xa4, 0xe4, 0xa7,
-            0xeb, 0x29, 0x84, 0x8c, 0x2a, 0x26, 0x57, 0x31, 0x00,
-        ];
-        let expect = b"The quick brown fox jumps over the lazy dog. ".repeat(8);
-        assert_eq!(inflate(raw_def).unwrap(), expect);
-    }
-
-    #[test]
-    fn gzip_roundtrip() {
-        // Hand-build a deterministic gzip with stored blocks (covers the container plus CRC32/ISIZE).
-        let raw = b"hello hello hello world";
-        let mut body = Vec::new();
-        body.push(0x01); // BFINAL=1, stored
-        body.extend_from_slice(&(raw.len() as u16).to_le_bytes());
-        body.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
-        body.extend_from_slice(raw);
-        let mut crc = Crc32::new();
-        crc.feed(raw);
-        let mut gz2 = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
-        gz2.extend_from_slice(&body);
-        gz2.extend_from_slice(&crc.finalize().to_le_bytes());
-        gz2.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        assert_eq!(gzip_decompress(&gz2).unwrap(), raw);
-    }
-
-    #[test]
-    fn gzip_crc_mismatch_rejected() {
-        let raw = b"abc";
-        let mut body = vec![0x01];
-        body.extend_from_slice(&3u16.to_le_bytes());
-        body.extend_from_slice(&(!3u16).to_le_bytes());
-        body.extend_from_slice(raw);
-        let mut gz = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
-        gz.extend_from_slice(&body);
-        gz.extend_from_slice(&0u32.to_le_bytes()); // wrong CRC
-        gz.extend_from_slice(&3u32.to_le_bytes());
-        assert!(gzip_decompress(&gz).is_err());
-    }
-
-    #[test]
-    fn deflate_compress_roundtrip() {
-        let cases: Vec<Vec<u8>> = vec![
-            Vec::new(),
-            b"a".to_vec(),
-            b"hello hello hello world".to_vec(),
-            (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect(),
-            vec![b'x'; 100_000],
-            b"The quick brown fox jumps over the lazy dog. ".repeat(500),
-        ];
-        for data in cases {
-            let c = deflate_compress(&data);
-            assert_eq!(inflate(&c).unwrap(), data, "roundtrip len={}", data.len());
-        }
-    }
-
-    #[test]
-    fn gzip_compress_roundtrip() {
-        for data in [
-            Vec::new(),
-            b"boot ramdisk test ".repeat(500),
-            vec![0u8; 70_000],
-        ] {
-            let gz = gzip_compress(&data);
-            assert_eq!(gzip_decompress(&gz).unwrap(), data);
-        }
-    }
-}
+mod tests;
