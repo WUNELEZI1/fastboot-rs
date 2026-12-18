@@ -152,6 +152,13 @@ python3 tests/parity/parity.py \
 Тестирование на реальной прошивке выполняется на QEMU + U-Boot с TCP fastboot; вывод `getvar`
 побайтно совпадает по 9 переменным. См. `docs/firmware-test-2026-12-06.md`.
 
+CI (`.github/workflows/ci.yml`) включает: Linux fmt/clippy/юнит-тесты (`check`), нативные тесты
+Windows (`windows-test`, включая `tests/tcp_e2e.rs` — реальный транспорт `tcp:` против
+внутрипроцессного фейкового загрузчика), сборки Windows x64/x86 и e2e-задачу с U-Boot
+(`u-boot-e2e`): `scripts/uboot-e2e.py` загружает U-Boot (с `TCP_FUNCTION_FASTBOOT`) в QEMU
+`virt`, затем запускает `fastboot-rs.exe -s tcp:127.0.0.1:<port>` под Wine и проверяет `getvar`
+и `continue`. Релизы по тегам по-прежнему выполняет только `release.yml` (сборка и публикация).
+
 ## Требования
 
 - Windows 10/11, x86 или x64.

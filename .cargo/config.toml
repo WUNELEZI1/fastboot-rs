@@ -1,24 +1,24 @@
-# 项目级 cargo 配置。
+# Project-level cargo configuration.
 #
-# 本工程**零第三方依赖**（Windows 系统调用由 src/winapi.rs 自行声明），
-# 因此不需要 vendor 目录，也不需要 crates.io 索引：`cargo build` 完全离线可用。
+# This project has ZERO third-party dependencies (Win32 calls are declared in
+# src/winapi.rs, image/filesystem handling is in src/fstoolkit), so no vendor
+# directory or crates.io index is needed: `cargo build` works fully offline.
 #
-# 工具链固化在 /workspace 内：
+# Toolchain is pinned under /workspace:
 #   export RUSTUP_HOME=/workspace/.rustup
-#   export CARGO_HOME=/workspace/.cargo      # 其中 config.toml 已配 rsproxy 国内源
+#   export CARGO_HOME=/workspace/.cargo      # configured with the rsproxy mirror
 #
-# 若将来新增依赖，国内源会自动生效（$CARGO_HOME/config.toml）。
+# If dependencies are added later, the mirror applies via $CARGO_HOME/config.toml.
 
-# 在 Linux 开发机上用 wine 运行 Windows 测试二进制（见 scripts/run-wine*.sh）。
-# 真机 / CI(Windows) 上不需要，cargo 会直接执行。
+# Run Windows test binaries under wine on Linux development machines (see
+# scripts/run-wine*.sh). Real Windows / Windows CI runs them directly.
 [target.x86_64-pc-windows-gnu]
 runner = "./scripts/run-wine.sh"
 
 [target.i686-pc-windows-gnu]
 runner = "./scripts/run-wine32.sh"
 
-# 这里刻意不设 [build] target：`cargo build` 默认按宿主平台构建，
-# 否则没有 Windows target 的机器会直接报 "can't find crate for `core`"。
-# 发布 Windows 产物时显式指定：
+# Intentionally no [build] target: `cargo build` uses the host platform, and a
+# pinned target fails on machines without it. Release builds pass it explicitly:
 #   cargo build --release --target x86_64-pc-windows-msvc
 #   cargo build --release --target i686-pc-windows-msvc
