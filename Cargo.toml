@@ -5,17 +5,17 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-# 零第三方依赖：Windows 系统调用由 src/winapi.rs 自行声明（extern "system"），
-# 镜像/文件系统处理为内嵌自研实现（src/fstoolkit）。
+# Zero third-party dependencies: Win32 calls are declared in src/winapi.rs
+# (extern "system"), image/filesystem handling is in-tree (src/fstoolkit).
 
 
-# 开发构建：编译速度最快、调试信息全开、体积最大
+# Development build: fastest compile, full debug info, largest binary
 [profile.dev]
 opt-level = 0
 debug = true
 incremental = true
 
-# 发布构建：编译最慢、调试全关、反逆向、性能最高、体积最小
+# Release build: slowest compile, no debug info, optimized for size, stripped
 [profile.release]
 opt-level = "s"
 lto = "fat"

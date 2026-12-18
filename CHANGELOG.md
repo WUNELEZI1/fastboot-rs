@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [0.1.2] - 2026-12-12
 
 ### Changed
+- Tests/CI: added `tests/tcp_e2e.rs` (real `tcp:` transport against an in-process fake
+  bootloader), a native Windows test job, and a QEMU + U-Boot end-to-end job driven by
+  `scripts/uboot-e2e.py`; `release.yml` remains packaging-only.
 - `main.rs` split by responsibility with no behaviour change: `commands.rs` (subcommand dispatch
   and `flashall`/`update`/`-w`), `flash.rs` (flashing primitives and partition helpers),
   `device.rs` (discovery/connection), `boot_image.rs` (`flash:raw` header assembly) and `ui.rs`

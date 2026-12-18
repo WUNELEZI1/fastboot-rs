@@ -148,6 +148,13 @@ python3 tests/parity/parity.py \
 真实固件测试使用 QEMU + U-Boot（TCP fastboot）；在该固件上 9 个 `getvar` 变量输出逐字节一致。
 详见 `docs/firmware-test-2026-12-06.md`。
 
+CI（`.github/workflows/ci.yml`）包含：Linux 格式/静态检查/单测（`check`）、Windows 原生测试
+（`windows-test`，含 `tests/tcp_e2e.rs`——用进程内假 bootloader 驱动真实 `tcp:` 传输）、
+Windows x64/x86 构建，以及 U-Boot e2e 任务（`u-boot-e2e`）：`scripts/uboot-e2e.py` 在 QEMU
+`virt` 下启动启用 `TCP_FUNCTION_FASTBOOT` 的 U-Boot，再用 Wine 运行
+`fastboot-rs.exe -s tcp:127.0.0.1:<port>` 校验 `getvar` 与 `continue`。tag 触发的发布仍由
+`release.yml` 负责，只做构建与发布。
+
 ## 环境要求
 
 - Windows 10/11，x86 或 x64。

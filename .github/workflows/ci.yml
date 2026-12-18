@@ -32,6 +32,67 @@ jobs:
       - name: Test
         run: cargo +nightly test --target x86_64-unknown-linux-gnu -- --nocapture
 
+  windows-test:
+    name: test (Windows x64, native, incl. TCP e2e)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        run: git clone --depth 1 "https://github.com/${{ github.repository }}.git" .
+
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+
+      - name: Clippy (Windows)
+        run: cargo +nightly clippy --all-targets --offline -- -D warnings
+
+      - name: Tests (Windows)
+        run: cargo +nightly test --offline
+
+  u-boot-e2e:
+    name: e2e (U-Boot in QEMU, TCP fastboot)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        run: git clone --depth 1 "https://github.com/${{ github.repository }}.git" .
+
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install QEMU, ARM cross toolchain and Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm gcc-arm-linux-gnueabi gcc-mingw-w64-x86-64 \
+            bison flex libssl-dev wine
+
+      - name: Build U-Boot (fastboot TCP on QEMU virt)
+        run: |
+          curl -fsSL https://github.com/u-boot/u-boot/archive/refs/heads/master.tar.gz | tar xz
+          cd u-boot-master
+          make qemu_arm_defconfig
+          ./scripts/config \
+            --enable TCP_FUNCTION_FASTBOOT --enable FASTBOOT --enable CMD_FASTBOOT \
+            --enable NET --enable NET_LEGACY --enable VIRTIO_NET --enable VIRTIO --enable DM_ETH \
+            --set-val FASTBOOT_BUF_ADDR 0x42000000 --set-val FASTBOOT_BUF_SIZE 0x02000000
+          make olddefconfig < /dev/null
+          make -j"$(nproc)" CROSS_COMPILE=arm-linux-gnueabi- < /dev/null
+
+      - name: Build fastboot-rs (Windows target for Wine)
+        run: cargo +nightly build --target x86_64-pc-windows-gnu --offline
+
+      - name: Run U-Boot e2e
+        env:
+          WINEDEBUG: -all
+          WINEPREFIX: ${{ runner.temp }}/wine
+        run: |
+          python3 scripts/uboot-e2e.py \
+            --u-boot u-boot-master/u-boot.bin \
+            --exe target/x86_64-pc-windows-gnu/debug/fastboot-rs.exe
+
   windows-build:
     name: build (Windows x64 + x86)
     runs-on: windows-latest

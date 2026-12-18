@@ -150,6 +150,13 @@ and count. Current result: **22/22 cases pass**, 2 marked `XFAIL` (expected diff
 Real-firmware testing is done against a QEMU + U-Boot build with TCP fastboot; `getvar` output is
 byte-identical across 9 variables on that firmware. See `docs/firmware-test-2026-12-06.md`.
 
+CI (`.github/workflows/ci.yml`) runs Linux lint/unit (`check`), native Windows tests
+(`windows-test`, including `tests/tcp_e2e.rs`, which drives the real `tcp:` transport against an
+in-process fake bootloader), Windows x64/x86 builds, and a U-Boot e2e job (`u-boot-e2e`):
+`scripts/uboot-e2e.py` boots U-Boot (built with `TCP_FUNCTION_FASTBOOT`) under QEMU `virt`,
+then runs the Wine-hosted `fastboot-rs.exe -s tcp:127.0.0.1:<port>` against it for `getvar`
+and `continue`. Tagged releases are handled by `release.yml` and remain build-and-publish only.
+
 ## Requirements
 
 - Windows 10/11, x86 or x64.
