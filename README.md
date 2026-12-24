@@ -111,7 +111,7 @@ The binary imports only system DLLs: `kernel32`, `setupapi`, `winusb`, `cfgmgr32
 
 ```console
 $ cargo tree
-fastboot-rs v0.1.0 (/workspace/fastboot-rs)
+fastboot-rs v0.1.0 (~/fastboot-rs)
 ```
 
 ### Release profile
@@ -148,7 +148,7 @@ It checks CLI text word-for-word, and requires **side-effecting device actions**
 and count. Current result: **22/22 cases pass**, 2 marked `XFAIL` (expected differences below).
 
 Real-firmware testing is done against a QEMU + U-Boot build with TCP fastboot; `getvar` output is
-byte-identical across 9 variables on that firmware. See `docs/firmware-test-2026-12-06.md`.
+byte-identical across 9 variables on that firmware.
 
 CI (`.github/workflows/ci.yml`) runs Linux lint/unit (`check`), native Windows tests
 (`windows-test`, including `tests/tcp_e2e.rs`, which drives the real `tcp:` transport against an

@@ -110,7 +110,7 @@ cargo +nightly build --release --target i686-pc-windows-gnu     # 32 位
 
 ```console
 $ cargo tree
-fastboot-rs v0.1.0 (/workspace/fastboot-rs)
+fastboot-rs v0.1.0 (~/fastboot-rs)
 ```
 
 ### release 配置
@@ -146,7 +146,6 @@ python3 tests/parity/parity.py \
 当前结果：**22/22 通过**，其中 2 项标记 `XFAIL`（预期差异见下）。
 
 真实固件测试使用 QEMU + U-Boot（TCP fastboot）；在该固件上 9 个 `getvar` 变量输出逐字节一致。
-详见 `docs/firmware-test-2026-12-06.md`。
 
 CI（`.github/workflows/ci.yml`）包含：Linux 格式/静态检查/单测（`check`）、Windows 原生测试
 （`windows-test`，含 `tests/tcp_e2e.rs`——用进程内假 bootloader 驱动真实 `tcp:` 传输）、

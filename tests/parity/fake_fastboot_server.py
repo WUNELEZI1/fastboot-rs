@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
-"""最小 fastboot 设备模拟器（仅用于对照测试，不参与 cargo test）。
+"""Minimal fastboot device simulator (for parity tests only; not part of cargo test).
 
-严格实现官方 TCP fastboot 的线格式（AOSP `fastboot/tcp.cpp`）：
+Implements the official TCP fastboot wire format (AOSP `fastboot/tcp.cpp`):
 
-    连接建立 → 双方交换 4 字节裸消息 "FB01"
-    之后每条消息（命令 / 数据 / 响应）→ [u64 大端长度][payload]
+    connection established -> both sides exchange the 4-byte bare message "FB01"
+    each subsequent message (command / data / response) -> [u64 big-endian length][payload]
 
-命令 payload 为 ASCII，不带 NUL 终止符；响应 payload 为 `OKAY..`/`FAIL..`/`DATA..`
-并保留协议要求的结尾 NUL。download/boot 之后的数据同样带长度帧头。
+Command payloads are ASCII without a NUL terminator; response payloads are
+`OKAY..`/`FAIL..`/`DATA..` and keep the trailing NUL required by the protocol.
+Data after download/boot uses the same length-prefixed framing.
 
-用法：
+Usage:
     fake_fastboot_server.py <port> [--log FILE] [--product NAME]
 
-日志（stdout 或 --log 文件）：
-    LISTEN <port>        已就绪
-    HANDSHAKE FB01       收到初始化消息
-    CMD <command>        收到的每条命令（按顺序，便于与官方逐条比对）
-    DONE                 连接结束
+Log lines (stdout or --log file):
+    LISTEN <port>        ready
+    HANDSHAKE FB01       initial message received
+    CMD <command>        each command received (in order, for comparison)
+    DONE                 connection closed
 """
 
 import socket
 import struct
 import sys
 
-# getvar 精确键的应答（覆盖官方 fastboot 会查询的键）
+# Exact getvar replies (covers keys queried by official fastboot)
 GETVAR = {
     "version": "0.4",
     "product": "test_device",
@@ -39,7 +40,7 @@ GETVAR = {
     "super-partition-name": "super",
     "snapshot-update-status": "none",
 }
-# 前缀匹配的分区属性
+# Prefix-matched partition attributes
 GETVAR_PREFIX = {
     "has-slot:": "yes",
     "is-logical:": "no",
@@ -47,7 +48,7 @@ GETVAR_PREFIX = {
     "partition-size:": "02000000",  # 32 MiB
 }
 
-# 这些命令只需回 OKAY
+# These commands only need an OKAY reply
 OK_ONLY = (
     "flash:",
     "erase:",
@@ -131,7 +132,7 @@ def main() -> int:
     def send_frame(payload: bytes) -> None:
         conn.sendall(struct.pack(">Q", len(payload)) + payload)
 
-    # FB01：4 字节裸消息
+    # FB01: 4-byte bare message
     hello = recv_exact(4)
     if hello is None:
         log("EOF before handshake")

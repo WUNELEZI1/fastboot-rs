@@ -112,7 +112,7 @@ cargo +nightly build --release --target i686-pc-windows-gnu     # 32 бита
 
 ```console
 $ cargo tree
-fastboot-rs v0.1.0 (/workspace/fastboot-rs)
+fastboot-rs v0.1.0 (~/fastboot-rs)
 ```
 
 ### Профиль release
@@ -150,7 +150,7 @@ python3 tests/parity/parity.py \
 (ожидаемые отличия ниже).
 
 Тестирование на реальной прошивке выполняется на QEMU + U-Boot с TCP fastboot; вывод `getvar`
-побайтно совпадает по 9 переменным. См. `docs/firmware-test-2026-12-06.md`.
+побайтно совпадает по 9 переменным.
 
 CI (`.github/workflows/ci.yml`) включает: Linux fmt/clippy/юнит-тесты (`check`), нативные тесты
 Windows (`windows-test`, включая `tests/tcp_e2e.rs` — реальный транспорт `tcp:` против

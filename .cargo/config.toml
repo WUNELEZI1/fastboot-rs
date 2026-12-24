@@ -3,12 +3,6 @@
 # This project has ZERO third-party dependencies (Win32 calls are declared in
 # src/winapi.rs, image/filesystem handling is in src/fstoolkit), so no vendor
 # directory or crates.io index is needed: `cargo build` works fully offline.
-#
-# Toolchain is pinned under /workspace:
-#   export RUSTUP_HOME=/workspace/.rustup
-#   export CARGO_HOME=/workspace/.cargo      # configured with the rsproxy mirror
-#
-# If dependencies are added later, the mirror applies via $CARGO_HOME/config.toml.
 
 # Run Windows test binaries under wine on Linux development machines (see
 # scripts/run-wine*.sh). Real Windows / Windows CI runs them directly.

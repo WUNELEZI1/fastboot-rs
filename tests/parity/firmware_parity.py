@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""真实固件对照：官方 fastboot vs fastboot-rs 对同一 U-Boot（QEMU，TCP fastboot）逐字节比对。"""
+"""Real-firmware parity: compare official fastboot and fastboot-rs byte-for-byte against the same U-Boot (QEMU, TCP fastboot)."""
 import argparse
 import os
 import re
@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-ADB_FB = "/workspace/android-sdk/platform-tools/fastboot"
+ADB_FB = os.environ.get("FASTBOOT_BIN", "/opt/android-sdk/platform-tools/fastboot")
 OURS = "/tmp/fbrs"
 TARGET = "tcp:127.0.0.1:15554"
 
@@ -25,7 +25,7 @@ CMDS = [
 
 
 def norm(out: str) -> str:
-    # 时间字段归一化
+    # Normalize timing fields
     out = re.sub(r"Total time: [\d.]+s", "Total time: Xs", out)
     out = re.sub(r"OKAY \[\s*[\d.]+s\]", "OKAY [Xs]", out)
     return out.rstrip()
@@ -51,10 +51,10 @@ def main():
         ok = n1 == n2 and rc1 == rc2
         print(f"[{'OK ' if ok else 'DIFF'}] {' '.join(c)}  rc={rc1}/{rc2}")
         if not ok:
-            print(f"  官方: {n1!r}")
+            print(f"  official: {n1!r}")
             print(f"  ours: {n2!r}")
             fails.append(" ".join(c))
-    print(f"\n结果: {len(CMDS)-len(fails)}/{len(CMDS)} 一致")
+    print(f"\nResult: {len(CMDS)-len(fails)}/{len(CMDS)} identical")
     return 1 if fails else 0
 
 
