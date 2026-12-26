@@ -1,4 +1,3 @@
-#![cfg(windows)]
 //! End-to-end tests over the AOSP TCP fastboot transport (`-s tcp:HOST[:PORT]`).
 //!
 //! An in-process fake bootloader implements the `FB01` handshake and the

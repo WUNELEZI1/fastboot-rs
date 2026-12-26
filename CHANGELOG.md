@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Cross-platform USB: Windows keeps the native WinUSB/androidusb.sys backend (high-speed path);
+  Linux and macOS use the pure-Rust `nusb` backend (usbfs/IOKit). TCP and UDP work identically
+  on all three platforms.
 - `--debug` protocol traces with coloured diagnostics.
 - `udp:HOST[:PORT]` fastboot transport (AOSP query/initialization/retransmission protocol).
 - AOSP-aligned `update` / `flashall` flows: `android-info.txt` requirement checks,
@@ -16,6 +19,8 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - `update` defaults to `update.zip` when no filename is given, matching official fastboot.
 - Internal modules split by responsibility; CLI output is unchanged.
+- Vendored `nusb` (non-Windows only); Windows builds still compile with zero third-party crates.
+- CI gained macOS tests and releases now publish Windows, Linux and macOS binaries.
 
 ### Fixed
 - `snapshot-update` now sends `snapshot-update:<action>` (colon), matching AOSP.

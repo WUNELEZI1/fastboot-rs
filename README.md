@@ -1,13 +1,13 @@
 # fastboot-rs
 
-**A fastboot reimplementation in pure Rust for Windows — zero third-party crates, zero DLLs, single file.**
+**A fastboot reimplementation in pure Rust for Windows, Linux and macOS — native WinUSB on Windows, nusb on Linux/macOS, single file.**
 
 [![CI](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64-blue.svg)](#requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64%20%C2%B7%20Linux%20%C2%B7%20macOS-blue.svg)](#requirements)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#dependencies)
-[![Tests](https://img.shields.io/badge/tests-31%20passing-success.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-50%20passing-success.svg)](#testing)
 
 **Languages:** English · [简体中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -20,9 +20,10 @@ is a drop-in replacement that matches its **commands, options, help text and out
 verbatim** — including column alignment and `FAILED (remote: '...')` wording — while being:
 
 - **Single-file.** About **458 KB** (official android-tools-fastboot 34.0.4 is ~494 KB).
-- **Dependency-free.** The dependency tree contains only this package. Win32 calls are declared
-  by hand in `src/winapi.rs` (`extern "system"`); there is no vendor directory and no crates.io
-  index requirement. `cargo build` works fully offline.
+- **Windows zero-dependency; offline everywhere.** On Windows the dependency tree contains only
+  this package: Win32 calls are declared by hand in `src/winapi.rs` (`extern "system"`). Linux and
+  macOS use the vendored pure-Rust `nusb` crate for USB. All dependencies are vendored, so builds
+  work fully offline on every platform.
 - **Self-implemented end to end.** Win32 FFI, CLI parser, error layer, sparse codec, minimal
   ext4/f2fs images, boot image builder, zip/deflate and the TCP transport all live here.
 
@@ -85,20 +86,22 @@ fastboot-rs.exe --slot all flash system system.img
 | `src/boot_image.rs` | Boot image assembly for `flash:raw` and OS version/patch encoders |
 | `src/ui.rs` | AOSP-compatible output helpers (column-51 status, `FAILED` formatting) |
 | `src/winapi.rs` | Self-declared Win32 FFI (SetupAPI / WinUSB / kernel32) with compile-time layout assertions |
-| `src/usb/` | WinUSB / `androidusb.sys` enumeration and transfers (FF/42/03 interface detection) |
+| `src/usb/` | Windows WinUSB / `androidusb.sys` backend plus Linux/macOS `nusb` backend (FF/42/03 interface detection) |
 | `src/fastboot_tcp.rs` | Fastboot over TCP: bare `FB01` handshake plus 8-byte big-endian length frames |
 | `src/ext4.rs` | Minimal ext4 image generator (the `format` fallback) |
 | `src/fstoolkit/` | Embedded toolkit (absorbed from [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs), MIT): sparse, bootimg, f2fs format, zip/deflate |
-| `src/usb_dev_stub.rs` | Development-only compile stub so pure-logic unit tests can run on CI |
 
 ## Building
 
 ```bash
 export RUSTUP_HOME=<workdir>/.rustup CARGO_HOME=<workdir>/.cargo
 
-# Release targets (MSVC; no MinGW toolchain needed)
+# Windows release targets (MSVC; no MinGW toolchain needed)
 cargo +nightly build --release --target x86_64-pc-windows-msvc
 cargo +nightly build --release --target i686-pc-windows-msvc
+
+# Linux / macOS release (nusb USB backend)
+cargo +nightly build --release
 
 # GNU targets, only used to run the test suite under wine from Linux
 cargo +nightly build --release --target x86_64-pc-windows-gnu   # 64-bit
@@ -109,10 +112,8 @@ The binary imports only system DLLs: `kernel32`, `setupapi`, `winusb`, `cfgmgr32
 
 ### Dependencies
 
-```console
-$ cargo tree
-fastboot-rs v0.1.0 (~/fastboot-rs)
-```
+Windows: no third-party crates. Linux/macOS: `nusb` plus its vendored transitive dependencies
+(no C library required). All crates live in `vendor/` for offline builds.
 
 ### Release profile
 
@@ -130,7 +131,7 @@ strip = "symbols"
 ```bash
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --target x86_64-pc-windows-gnu --all-targets --offline -- -D warnings
-cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 31 tests
+cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 43 tests (unit + TCP/update/UDP e2e)
 ```
 
 `tests/parity/` compares against the official binary using a minimal fastboot server that
@@ -150,21 +151,21 @@ and count. Current result: **22/22 cases pass**, 2 marked `XFAIL` (expected diff
 Real-firmware testing is done against a QEMU + U-Boot build with TCP fastboot; `getvar` output is
 byte-identical across 9 variables on that firmware.
 
-CI (`.github/workflows/ci.yml`) runs Linux lint/unit (`check`), native Windows tests
-(`windows-test`, including `tests/tcp_e2e.rs`, which drives the real `tcp:` transport against an
-in-process fake bootloader), Windows x64/x86 builds, and a U-Boot e2e job (`u-boot-e2e`):
+CI (`.github/workflows/ci.yml`) runs Linux lint/unit/e2e (`check`), native Windows tests
+(`windows-test`), macOS tests (`macos-test`), Windows x64/x86 builds, and a U-Boot e2e job (`u-boot-e2e`):
 `scripts/uboot-e2e.py` boots U-Boot (built with `TCP_FUNCTION_FASTBOOT`) under QEMU `virt`,
 then runs the Wine-hosted `fastboot-rs.exe -s tcp:127.0.0.1:<port>` against it for `getvar`
 and `continue`. Tagged releases are handled by `release.yml` and remain build-and-publish only.
 
 ## Requirements
 
-- Windows 10/11, x86 or x64.
+- Windows 10/11 (x86/x64), Linux, or macOS.
+- Windows: the fastboot interface must be bound to WinUSB (native high-speed backend); no external DLLs.
+- Linux: access to `/dev/bus/usb` (e.g. udev rule `SUBSYSTEM=="usb", MODE="0660", GROUP="plugdev"`). macOS: no extra USB permissions.
 - A device in fastboot mode, or a TCP/UDP fastboot endpoint (`-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]`).
 
 ## Known boundaries
 
-- Windows only.
 - `format` writes a minimal filesystem prefix generated locally; official calls `mke2fs` /
   `make_f2fs` from platform-tools. Device-side actions are equivalent (download + flash) but the
   download size differs (`XFAIL`).

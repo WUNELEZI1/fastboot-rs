@@ -5,8 +5,12 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-# Zero third-party dependencies: Win32 calls are declared in src/winapi.rs
-# (extern "system"), image/filesystem handling is in-tree (src/fstoolkit).
+# Windows has zero third-party dependencies: Win32 calls are declared in
+# src/winapi.rs (extern "system"), image/filesystem handling is in-tree
+# (src/fstoolkit). Linux/macOS use nusb for the USB backend.
+
+[target.'cfg(not(windows))'.dependencies]
+nusb = "0.2.10"
 
 
 # Development build: fastest compile, full debug info, largest binary

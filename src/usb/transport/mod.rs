@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
 use crate::winapi::{
     CM_Get_Parent, CloseHandle, CreateFileW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DeviceIoControl,
     FALSE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE,
@@ -23,34 +24,50 @@ use crate::winapi::{
 };
 
 use crate::error::Result;
-use crate::usb::WinUsbDeviceInfo;
+use crate::usb::FastbootDeviceInfo;
+#[cfg(windows)]
 use crate::usb::enumerate::{collect_interface_paths, parse_vid_pid, read_interface_path};
+#[cfg(windows)]
 use crate::usb::{DEVINST, FASTBOOT_ENUM_GUIDS, GUID_USB_HUB};
 
 /// Bulk read timeout (ms), so `read_raw` never blocks forever after an offline command.
+#[cfg(windows)]
 const READ_TIMEOUT_MS: u32 = 2000;
 /// WinUSB pipe policy: transfer timeout (0x03 per usbioctl.h).
+#[cfg(windows)]
 const PIPE_TRANSFER_TIMEOUT: u32 = 0x03;
 /// USB endpoint transfer type: BULK.
+#[cfg(windows)]
 const ENDPOINT_TRANSFER_TYPE_BULK: u8 = 0x02;
 /// `USB_CONNECTION_STATUS::DeviceConnected`.
+#[cfg(windows)]
 const USB_CONNECTION_STATUS_CONNECTED: u32 = 1;
 
 /// Whether an error is an endpoint read timeout (121 / `ERROR_SEM_TIMEOUT`), used for bounded retries.
 fn is_sem_timeout(e: &crate::error::Error) -> bool {
-    e.to_string().contains("error code 121")
+    #[cfg(windows)]
+    {
+        e.to_string().contains("error code 121")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 // ==================== transport backends ====================
 
 enum Transport {
     /// androidusb.sys composite interface: interface handle plus bulk read/write pipe handles.
+    #[cfg(windows)]
     Composite {
         interface: HANDLE,
         read_pipe: HANDLE,
         write_pipe: HANDLE,
     },
     /// WinUSB device: interface handle, WinUSB handle and pipe ids.
+    #[cfg(windows)]
     WinUsb {
         interface: HANDLE,
         handle: WINUSB_INTERFACE_HANDLE,
@@ -61,6 +78,11 @@ enum Transport {
     Tcp(crate::fastboot_tcp::TcpFastboot),
     /// Fastboot over UDP (official `-s udp:HOST[:PORT]`).
     Udp(crate::fastboot_udp::UdpFastboot),
+    /// Fastboot over USB via nusb (Linux/macOS).
+    #[cfg(not(windows))]
+    Nusb(Box<crate::usb::nusb_backend::NusbTransport>),
+    /// Closed / released transport.
+    Closed,
 }
 
 unsafe impl Send for Transport {}
@@ -68,10 +90,9 @@ unsafe impl Sync for Transport {}
 
 impl Drop for Transport {
     fn drop(&mut self) {
+        #[cfg(windows)]
         unsafe {
             match self {
-                // Network transports close their sockets on drop.
-                Transport::Tcp(_) | Transport::Udp(_) => {}
                 Transport::Composite {
                     interface,
                     read_pipe,
@@ -95,6 +116,8 @@ impl Drop for Transport {
                         CloseHandle(*interface);
                     }
                 }
+                // Network transports and the closed state need no explicit teardown.
+                Transport::Tcp(_) | Transport::Udp(_) | Transport::Closed => {}
             }
         }
     }
@@ -148,35 +171,58 @@ pub struct FastbootClient {
     pub(crate) pid: u16,
 }
 
+#[cfg(windows)]
 mod connect;
 mod flash_ops;
 mod ops;
+#[cfg(windows)]
 mod winusb;
 
 impl FastbootClient {
     /// Enumerate all Fastboot devices. Serials are read from USB descriptors without connecting, so this is synchronous.
-    pub fn enumerate() -> Result<Vec<WinUsbDeviceInfo>> {
-        Ok(unsafe { crate::usb::enumerate::find_fastboot_devices() })
+    pub fn enumerate() -> Result<Vec<FastbootDeviceInfo>> {
+        #[cfg(windows)]
+        {
+            Ok(unsafe { crate::usb::enumerate::find_fastboot_devices() })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(crate::usb::nusb_backend::enumerate_devices())
+        }
     }
 
     /// Lightweight candidate enumeration: `(VID, PID)` of every real Fastboot interface (FF/42/03), polled after `reboot`.
     /// Validates interface descriptors only (no serial reads) with bounded cost; FF/42/03 checks reject ADB/MTP.
     pub fn enumerate_candidates() -> Vec<(u16, u16)> {
-        let mut out: Vec<(u16, u16)> = Vec::new();
-        for guid in FASTBOOT_ENUM_GUIDS {
-            let paths = unsafe { collect_interface_paths(guid) };
-            for (path, _) in paths {
-                if !unsafe { is_fastboot_interface(&path) } {
-                    continue;
-                }
-                if let Some((v, p)) = parse_vid_pid(&path) {
-                    if !out.contains(&(v, p)) {
-                        out.push((v, p));
+        #[cfg(windows)]
+        {
+            let mut out: Vec<(u16, u16)> = Vec::new();
+            for guid in FASTBOOT_ENUM_GUIDS {
+                let paths = unsafe { collect_interface_paths(guid) };
+                for (path, _) in paths {
+                    if !unsafe { is_fastboot_interface(&path) } {
+                        continue;
+                    }
+                    if let Some((v, p)) = parse_vid_pid(&path) {
+                        if !out.contains(&(v, p)) {
+                            out.push((v, p));
+                        }
                     }
                 }
             }
+            out
         }
-        out
+        #[cfg(not(windows))]
+        {
+            let mut out: Vec<(u16, u16)> = Vec::new();
+            for d in Self::enumerate().unwrap_or_default() {
+                let pair = (d.vendor_id, d.product_id);
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+            out
+        }
     }
 
     /// Connect to a network device (official `-s tcp:HOST[:PORT]` or `udp:HOST[:PORT]`).
@@ -206,8 +252,23 @@ impl FastbootClient {
     }
 
     /// Connect to a Fastboot device.
-    pub fn connect(info: &WinUsbDeviceInfo) -> Result<Self> {
-        unsafe { connect::connect_device(info) }
+    pub fn connect(info: &FastbootDeviceInfo) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            unsafe { connect::connect_device(info) }
+        }
+        #[cfg(not(windows))]
+        {
+            let transport = crate::usb::nusb_backend::open_transport(info)?;
+            Ok(Self {
+                transport: Transport::Nusb(Box::new(transport)),
+                max_out: 1 << 20,
+                max_in: 1 << 20,
+                max_download: None,
+                vid: info.vendor_id,
+                pid: info.product_id,
+            })
+        }
     }
 
     // ---- low-level USB communication ----
@@ -216,44 +277,43 @@ impl FastbootClient {
         if crate::usb::is_debug() {
             crate::trace!("usb write {} bytes", data.len());
         }
-        unsafe {
-            match &mut self.transport {
-                Transport::Composite { write_pipe, .. } => {
-                    let mut written = 0u32;
-                    if WriteFile(
-                        *write_pipe,
-                        data.as_ptr(),
-                        data.len() as u32,
-                        &mut written,
-                        std::ptr::null_mut(),
-                    ) == FALSE
-                    {
-                        bail!("endpoint write failed: error code {}", GetLastError());
-                    }
+        match &mut self.transport {
+            Transport::Tcp(t) => t.send(data)?,
+            Transport::Udp(u) => u.send(data)?,
+            #[cfg(not(windows))]
+            Transport::Nusb(n) => n.send(data)?,
+            #[cfg(windows)]
+            Transport::Composite { write_pipe, .. } => unsafe {
+                let mut written = 0u32;
+                if WriteFile(
+                    *write_pipe,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                ) == FALSE
+                {
+                    bail!("endpoint write failed: error code {}", GetLastError());
                 }
-                Transport::Tcp(t) => {
-                    t.send(data)?;
+            },
+            #[cfg(windows)]
+            Transport::WinUsb {
+                handle, write_pipe, ..
+            } => unsafe {
+                let mut written = 0u32;
+                if WinUsb_WritePipe(
+                    *handle,
+                    *write_pipe,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                ) == FALSE
+                {
+                    bail!("endpoint write failed: error code {}", GetLastError());
                 }
-                Transport::Udp(u) => {
-                    u.send(data)?;
-                }
-                Transport::WinUsb {
-                    handle, write_pipe, ..
-                } => {
-                    let mut written = 0u32;
-                    if WinUsb_WritePipe(
-                        *handle,
-                        *write_pipe,
-                        data.as_ptr(),
-                        data.len() as u32,
-                        &mut written,
-                        std::ptr::null_mut(),
-                    ) == FALSE
-                    {
-                        bail!("endpoint write failed: error code {}", GetLastError());
-                    }
-                }
-            }
+            },
+            Transport::Closed => bail!("transport closed"),
         }
         Ok(())
     }
@@ -274,43 +334,50 @@ impl FastbootClient {
     }
 
     fn read_raw_once(&mut self) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; self.max_in.max(64).max(1024)];
-        let mut transferred = 0u32;
-        unsafe {
-            match &mut self.transport {
-                Transport::Tcp(t) => return t.read_response(),
-                Transport::Udp(u) => return u.read_response(),
-                Transport::Composite { read_pipe, .. } => {
-                    if ReadFile(
-                        *read_pipe,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut transferred,
-                        std::ptr::null_mut(),
-                    ) == FALSE
-                    {
-                        bail!("endpoint read failed: error code {}", GetLastError());
-                    }
+        match &mut self.transport {
+            Transport::Tcp(t) => t.read_response(),
+            Transport::Udp(u) => u.read_response(),
+            #[cfg(not(windows))]
+            Transport::Nusb(n) => n.read_response(),
+            #[cfg(windows)]
+            Transport::Composite { read_pipe, .. } => unsafe {
+                let mut buf = vec![0u8; self.max_in.max(64).max(1024)];
+                let mut transferred = 0u32;
+                if ReadFile(
+                    *read_pipe,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut transferred,
+                    std::ptr::null_mut(),
+                ) == FALSE
+                {
+                    bail!("endpoint read failed: error code {}", GetLastError());
                 }
-                Transport::WinUsb {
-                    handle, read_pipe, ..
-                } => {
-                    if WinUsb_ReadPipe(
-                        *handle,
-                        *read_pipe,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut transferred,
-                        std::ptr::null_mut(),
-                    ) == FALSE
-                    {
-                        bail!("endpoint read failed: error code {}", GetLastError());
-                    }
+                buf.truncate(transferred as usize);
+                Ok(buf)
+            },
+            #[cfg(windows)]
+            Transport::WinUsb {
+                handle, read_pipe, ..
+            } => unsafe {
+                let mut buf = vec![0u8; self.max_in.max(64).max(1024)];
+                let mut transferred = 0u32;
+                if WinUsb_ReadPipe(
+                    *handle,
+                    *read_pipe,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut transferred,
+                    std::ptr::null_mut(),
+                ) == FALSE
+                {
+                    bail!("endpoint read failed: error code {}", GetLastError());
                 }
-            }
+                buf.truncate(transferred as usize);
+                Ok(buf)
+            },
+            Transport::Closed => bail!("transport closed"),
         }
-        buf.truncate(transferred as usize);
-        Ok(buf)
     }
 
     // ---- protocol ----
@@ -376,43 +443,38 @@ impl FastbootClient {
 
     /// Close the USB connection and release handles so the device re-enumerates cleanly (required after reboot).
     pub fn close(&mut self) {
-        unsafe {
-            match &mut self.transport {
-                Transport::Tcp(t) => {
-                    t.close();
+        match &mut self.transport {
+            Transport::Tcp(t) => t.close(),
+            Transport::Udp(u) => u.close(),
+            #[cfg(not(windows))]
+            Transport::Nusb(n) => n.close(),
+            #[cfg(windows)]
+            Transport::WinUsb { interface, .. } => unsafe {
+                // After an offline command the device is often in a surprise-removed state, where WinUsb_Free may block or
+                // fault; closing the underlying file handle releases the interface and process exit reclaims the rest.
+                if *interface != INVALID_HANDLE_VALUE {
+                    CloseHandle(*interface);
                 }
-                Transport::Udp(u) => {
-                    u.close();
+            },
+            #[cfg(windows)]
+            Transport::Composite {
+                interface,
+                read_pipe,
+                write_pipe,
+            } => unsafe {
+                if *read_pipe != INVALID_HANDLE_VALUE {
+                    CloseHandle(*read_pipe);
                 }
-                Transport::WinUsb { interface, .. } => {
-                    // After an offline command the device is often in a surprise-removed state, where WinUsb_Free may block or
-                    // fault; closing the underlying file handle releases the interface and process exit reclaims the rest.
-                    if *interface != INVALID_HANDLE_VALUE {
-                        CloseHandle(*interface);
-                    }
+                if *write_pipe != INVALID_HANDLE_VALUE {
+                    CloseHandle(*write_pipe);
                 }
-                Transport::Composite {
-                    interface,
-                    read_pipe,
-                    write_pipe,
-                } => {
-                    if *read_pipe != INVALID_HANDLE_VALUE {
-                        CloseHandle(*read_pipe);
-                    }
-                    if *write_pipe != INVALID_HANDLE_VALUE {
-                        CloseHandle(*write_pipe);
-                    }
-                    if *interface != INVALID_HANDLE_VALUE {
-                        CloseHandle(*interface);
-                    }
+                if *interface != INVALID_HANDLE_VALUE {
+                    CloseHandle(*interface);
                 }
-            }
-            self.transport = Transport::Composite {
-                interface: INVALID_HANDLE_VALUE,
-                read_pipe: INVALID_HANDLE_VALUE,
-                write_pipe: INVALID_HANDLE_VALUE,
-            };
+            },
+            Transport::Closed => {}
         }
+        self.transport = Transport::Closed;
     }
 
     /// Fetch a single variable (prefer OKAY data, then INFO text).
@@ -454,5 +516,7 @@ impl FastbootClient {
     }
 }
 
+#[cfg(windows)]
 pub(crate) use connect::{read_serial_via_fastboot, read_serial_via_hub};
+#[cfg(windows)]
 pub(crate) use winusb::is_fastboot_interface;

@@ -245,7 +245,7 @@ pub(super) unsafe fn try_connect_winusb_all(
 /// Connection fallback chain for a device interface:
 ///   1. bare `ANDROID_USB_CLASS_ID` interface (WinUSB) -> 2. enumerate interfaces for a WinUSB child (composite) ->
 ///   3. androidusb.sys composite pipe path `\\PIPE_<NN>` (last resort).
-pub(crate) unsafe fn connect_device(info: &WinUsbDeviceInfo) -> Result<FastbootClient> {
+pub(crate) unsafe fn connect_device(info: &FastbootDeviceInfo) -> Result<FastbootClient> {
     debug!(
         "trying the bare ANDROID_USB_CLASS_ID interface: {}",
         info.device_name

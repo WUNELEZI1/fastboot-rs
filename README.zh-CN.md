@@ -1,13 +1,13 @@
 # fastboot-rs
 
-**纯 Rust 实现的 Windows fastboot —— 零第三方 crate、零外部 DLL、单文件。**
+**纯 Rust 实现的 Windows / Linux / macOS fastboot —— Windows 原生 WinUSB、Linux/macOS 使用 nusb，单文件。**
 
 [![CI](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64-blue.svg)](#环境要求)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64%20%C2%B7%20Linux%20%C2%B7%20macOS-blue.svg)](#环境要求)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#依赖)
-[![Tests](https://img.shields.io/badge/tests-31%20passing-success.svg)](#测试)
+[![Tests](https://img.shields.io/badge/tests-50%20passing-success.svg)](#测试)
 
 **语言：** [English](README.md) · 简体中文 · [Русский](README.ru.md)
 
@@ -84,20 +84,22 @@ fastboot-rs.exe --slot all flash system system.img
 | `src/boot_image.rs` | `flash:raw` 的 boot 镜像组装与 OS 版本/补丁字段编码 |
 | `src/ui.rs` | 与 AOSP 一致的输出辅助（第 51 列状态、`FAILED` 格式） |
 | `src/winapi.rs` | 自写 Win32 FFI（SetupAPI / WinUSB / kernel32），含编译期布局断言 |
-| `src/usb/` | WinUSB / `androidusb.sys` 枚举与传输（FF/42/03 接口识别） |
+| `src/usb/` | Windows WinUSB / `androidusb.sys` 后端与 Linux/macOS `nusb` 后端（FF/42/03 接口识别） |
 | `src/fastboot_tcp.rs` | Fastboot over TCP：裸 `FB01` 握手 + 8 字节大端长度帧 |
 | `src/ext4.rs` | 最小 ext4 镜像生成（`format` 回退路径） |
 | `src/fstoolkit/` | 内嵌工具链（源码吸收自 [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs)，MIT）：sparse、bootimg、f2fs format、zip/deflate |
-| `src/usb_dev_stub.rs` | 仅开发期：非 Windows 编译桩，让纯逻辑单测可在 CI 运行 |
 
 ## 构建
 
 ```bash
 export RUSTUP_HOME=<workdir>/.rustup CARGO_HOME=<workdir>/.cargo
 
-# 正式发布（MSVC，无需 MinGW 工具链）
+# Windows 正式发布（MSVC，无需 MinGW 工具链）
 cargo +nightly build --release --target x86_64-pc-windows-msvc
 cargo +nightly build --release --target i686-pc-windows-msvc
+
+# Linux / macOS 正式发布（nusb USB 后端）
+cargo +nightly build --release
 
 # GNU 目标，仅用于在 Linux 下通过 wine 跑测试
 cargo +nightly build --release --target x86_64-pc-windows-gnu   # 64 位
@@ -129,7 +131,7 @@ strip = "symbols"
 ```bash
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --target x86_64-pc-windows-gnu --all-targets --offline -- -D warnings
-cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 31 个用例
+cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 43 个用例（单测 + TCP/update/UDP e2e）
 ```
 
 `tests/parity/` 以官方二进制为基准，使用严格实现官方长度帧的最小 fastboot 服务端：
@@ -156,12 +158,13 @@ Windows x64/x86 构建，以及 U-Boot e2e 任务（`u-boot-e2e`）：`scripts/u
 
 ## 环境要求
 
-- Windows 10/11，x86 或 x64。
+- Windows 10/11（x86/x64）、Linux 或 macOS。
+- Windows：fastboot 接口需绑定 WinUSB（原生高速通道），无外部 DLL 依赖。
+- Linux：需要 `/dev/bus/usb` 权限（例如 udev 规则 `SUBSYSTEM=="usb", MODE="0660", GROUP="plugdev"`）；macOS 无需额外 USB 权限。
 - 处于 fastboot 模式的设备，或 TCP/UDP fastboot 端点（`-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]`）。
 
 ## 已知边界
 
-- 仅支持 Windows。
 - `format` 写本地生成的最小文件系统前缀；官方调用 platform-tools 的 `mke2fs` /
   `make_f2fs`。设备侧动作等价（download + flash），但 download 尺寸不同（`XFAIL`）。
 - `--slot all` / `--slot other` 不重复查询 `slot-count` / `has-slot`，动作序列与官方一致。

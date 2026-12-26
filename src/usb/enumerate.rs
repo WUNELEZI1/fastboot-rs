@@ -12,7 +12,7 @@ use crate::usb::{DEVINST, DEVPKEY_SERIAL, FASTBOOT_ENUM_GUIDS, FASTBOOT_VIDS};
 
 /// Enumerated Fastboot device information.
 #[derive(Debug, Clone)]
-pub struct WinUsbDeviceInfo {
+pub struct FastbootDeviceInfo {
     pub vendor_id: u16,
     pub product_id: u16,
     pub serial_number: Option<String>,
@@ -174,7 +174,7 @@ pub(crate) unsafe fn collect_interface_paths(guid: &GUID) -> Vec<(String, DEVINS
 /// Validate that `path` is a Fastboot interface (FF/42/03), read its serial and add it to the list.
 /// Serials fall back through "hub descriptor -> device tree walk -> protocol getvar".
 pub(crate) unsafe fn try_add_fastboot_device(
-    devices: &mut Vec<WinUsbDeviceInfo>,
+    devices: &mut Vec<FastbootDeviceInfo>,
     path: String,
     devinst: DEVINST,
 ) {
@@ -190,7 +190,7 @@ pub(crate) unsafe fn try_add_fastboot_device(
         "device interface: '{}' VID={:04X} PID={:04X} serial={:?}",
         path, vid, pid, serial
     );
-    devices.push(WinUsbDeviceInfo {
+    devices.push(FastbootDeviceInfo {
         vendor_id: vid,
         product_id: pid,
         serial_number: serial,
@@ -202,8 +202,8 @@ pub(crate) unsafe fn try_add_fastboot_device(
 
 /// Enumerate all Fastboot interfaces via SetupAPI (two paths: `ANDROID_USB_CLASS_ID` + `GUID_USB_DEVICE`).
 /// Each candidate passes the FF/42/03 check in `try_add_fastboot_device`; duplicates are removed by (VID, PID, serial).
-pub(crate) unsafe fn find_fastboot_devices() -> Vec<WinUsbDeviceInfo> {
-    let mut devices: Vec<WinUsbDeviceInfo> = Vec::new();
+pub(crate) unsafe fn find_fastboot_devices() -> Vec<FastbootDeviceInfo> {
+    let mut devices: Vec<FastbootDeviceInfo> = Vec::new();
     for &guid in FASTBOOT_ENUM_GUIDS {
         for (path, devinst) in collect_interface_paths(guid) {
             try_add_fastboot_device(&mut devices, path, devinst);

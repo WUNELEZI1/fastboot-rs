@@ -38,10 +38,6 @@ mod fstoolkit;
 mod i18n;
 mod log;
 mod ui;
-#[cfg(windows)]
-mod usb;
-#[cfg(not(windows))]
-#[path = "usb_dev_stub.rs"]
 mod usb;
 #[cfg(windows)]
 mod winapi;

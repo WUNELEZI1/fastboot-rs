@@ -1,13 +1,13 @@
 # fastboot-rs
 
-**Реализация fastboot на чистом Rust для Windows — без сторонних crate'ов, без DLL, один файл.**
+**Реализация fastboot на чистом Rust для Windows, Linux и macOS — нативный WinUSB в Windows, nusb в Linux/macOS, один файл.**
 
 [![CI](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/WUNELEZI1/fastboot-rs/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64-blue.svg)](#требования)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64%20%C2%B7%20Linux%20%C2%B7%20macOS-blue.svg)](#требования)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#зависимости)
-[![Tests](https://img.shields.io/badge/tests-31%20passing-success.svg)](#тестирование)
+[![Tests](https://img.shields.io/badge/tests-50%20passing-success.svg)](#тестирование)
 
 **Языки:** [English](README.md) · [简体中文](README.zh-CN.md) · Русский
 
@@ -86,11 +86,10 @@ fastboot-rs.exe --slot all flash system system.img
 | `src/boot_image.rs` | Сборка boot-образа для `flash:raw` и кодирование версии/уровня патча ОС |
 | `src/ui.rs` | Вспомогатели вывода в стиле AOSP (статус в колонке 51, формат `FAILED`) |
 | `src/winapi.rs` | Собственные FFI Win32 (SetupAPI / WinUSB / kernel32) с проверками раскладки при компиляции |
-| `src/usb/` | Перечисление и передача WinUSB / `androidusb.sys` (интерфейсы FF/42/03) |
+| `src/usb/` | Бэкенды Windows WinUSB / `androidusb.sys` и Linux/macOS `nusb` (интерфейсы FF/42/03) |
 | `src/fastboot_tcp.rs` | Fastboot over TCP: «голое» рукопожатие `FB01` и 8-байтовые big-endian кадры |
 | `src/ext4.rs` | Минимальный генератор образа ext4 (запасной путь `format`) |
 | `src/fstoolkit/` | Встроенный набор инструментов (взят из [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs), MIT): sparse, bootimg, f2fs, zip/deflate |
-| `src/usb_dev_stub.rs` | Только для разработки: заглушка, позволяющая запускать логические тесты в CI |
 
 ## Сборка
 
@@ -161,12 +160,13 @@ Windows (`windows-test`, включая `tests/tcp_e2e.rs` — реальный 
 
 ## Требования
 
-- Windows 10/11, x86 или x64.
+- Windows 10/11 (x86/x64), Linux или macOS.
+- Windows: интерфейс fastboot должен быть привязан к WinUSB (нативный быстрый путь), без внешних DLL.
+- Linux: доступ к `/dev/bus/usb` (например, udev-правило `SUBSYSTEM=="usb", MODE="0660", GROUP="plugdev"`). macOS: дополнительных прав для USB не требуется.
 - Устройство в режиме fastboot либо TCP/UDP-эндпоинт fastboot (`-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]`).
 
 ## Известные ограничения
 
-- Только Windows.
 - `format` записывает минимальный префикс файловой системы, созданный локально; официальный
   вызывает `mke2fs` / `make_f2fs` из platform-tools. Действия на устройстве эквивалентны
   (download + flash), но размер download отличается (`XFAIL`).

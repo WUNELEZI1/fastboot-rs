@@ -1,4 +1,3 @@
-#![cfg(windows)]
 //! End-to-end tests for the AOSP-aligned `update` flow over the TCP transport.
 
 use std::collections::HashMap;

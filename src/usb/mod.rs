@@ -1,6 +1,4 @@
-//! Windows USB backend: SetupAPI enumeration + WinUSB / androidusb.sys transport + Fastboot protocol.
-//!
-//! Windows only (32/64-bit), zero external DLLs: USB uses the built-in driver.
+//! Cross-platform USB backend: native WinUSB on Windows, nusb on Linux/macOS.
 
 #![allow(
     non_snake_case,
@@ -13,11 +11,15 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+#[cfg(windows)]
 use crate::winapi::{DEVPROPKEY, GUID, GUID_DEVINTERFACE_USB_DEVICE, GUID_DEVINTERFACE_USB_HUB};
 
 #[macro_use]
 mod macros;
+#[cfg(windows)]
 mod enumerate;
+#[cfg(not(windows))]
+mod nusb_backend;
 mod transport;
 
 /// Debug switch (command-line `--debug`).
@@ -33,6 +35,7 @@ pub fn is_debug() -> bool {
     DEBUG.load(Ordering::SeqCst)
 }
 
+#[cfg(windows)]
 mod windows_constants {
     use super::*;
     /// Device node instance handle (actually a `u32` in cfgmgr32, on both 32- and 64-bit Windows).
@@ -91,7 +94,10 @@ mod windows_constants {
         pid: 19,
     };
 }
-#[allow(unused_imports)]
-pub use enumerate::WinUsbDeviceInfo;
-pub use transport::{FastbootClient as WinUsbFastbootClient, PieceStage, ResponseLine};
+#[cfg(windows)]
+pub use enumerate::FastbootDeviceInfo;
+#[cfg(not(windows))]
+pub use nusb_backend::FastbootDeviceInfo;
+pub use transport::{FastbootClient, PieceStage, ResponseLine};
+#[cfg(windows)]
 pub(crate) use windows_constants::*;

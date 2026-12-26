@@ -3,10 +3,10 @@
 
 use crate::error::Result;
 use crate::i18n;
-use crate::usb::WinUsbFastbootClient;
+use crate::usb::FastbootClient as UsbFastbootClient;
 
-/// Client type used by device command dispatch (Windows WinUSB backend).
-pub(crate) type FastbootClient = WinUsbFastbootClient;
+/// Client type used by device command dispatch (WinUSB on Windows, nusb elsewhere).
+pub(crate) type FastbootClient = UsbFastbootClient;
 
 /// List connected devices in native fastboot format: <serial>\t<state>.
 pub(crate) fn list_devices(long: bool) -> Result<()> {

@@ -1,4 +1,3 @@
-#![cfg(windows)]
 //! End-to-end test for `-s udp:HOST[:PORT]` (AOSP UDP fastboot transport).
 
 use std::net::UdpSocket;
