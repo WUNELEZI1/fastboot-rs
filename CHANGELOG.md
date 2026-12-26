@@ -8,13 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - `--debug` protocol traces with coloured diagnostics.
+- `udp:HOST[:PORT]` fastboot transport (AOSP query/initialization/retransmission protocol).
+- AOSP-aligned `update` / `flashall` flows: `android-info.txt` requirement checks,
+  slot activation, snapshot-merge cancellation, fixed image order and `super_empty.img`
+  handling via `update-super:<name>[:wipe]` (userspace fastbootd) with automatic reconnect.
 
 ### Changed
+- `update` defaults to `update.zip` when no filename is given, matching official fastboot.
 - Internal modules split by responsibility; CLI output is unchanged.
 
 ### Fixed
+- `snapshot-update` now sends `snapshot-update:<action>` (colon), matching AOSP.
 - `reboot`, `reboot-*` and `continue` wait for the device response, report failures and exit
   non-zero; `reboot-bootloader` matches official fastboot output.
+- `-w` no longer wipes twice before flashing.
 
 ## [0.1.2] - 2026-12-12
 

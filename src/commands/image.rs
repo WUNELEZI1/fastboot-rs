@@ -13,7 +13,8 @@ use crate::i18n;
 use crate::ui::{finished, step_failed, step_label, step_okay};
 
 use super::DispatchOpts;
-use super::flows::{apply_update, flash_all};
+use super::flows::flash_all;
+use super::update::apply_update;
 
 pub(super) fn flash(
     fb: &mut FastbootClient,
@@ -177,11 +178,13 @@ pub(super) fn boot(
 // in official order, optionally rebooting afterwards.
 pub(super) fn flashall(
     fb: &mut FastbootClient,
+    _rest: &[String],
+    serial: &Option<String>,
     slot: &Option<String>,
     opts: &DispatchOpts<'_>,
     start_total: Instant,
 ) -> Result<()> {
-    flash_all(fb, slot, start_total, opts)?;
+    flash_all(fb, serial, slot, start_total, opts)?;
     if !opts.skip_reboot {
         let _ = fb.command("reboot");
     }
@@ -192,16 +195,18 @@ pub(super) fn flashall(
 pub(super) fn update(
     fb: &mut FastbootClient,
     rest: &[String],
+    serial: &Option<String>,
     slot: &Option<String>,
     opts: &DispatchOpts<'_>,
     start_total: Instant,
 ) -> Result<()> {
-    let zip_path = rest.first().ok_or_else(|| {
-        anyhow!(
-            "{}",
-            i18n::text_args("missing_arg", &["update", i18n::text("n_zip")])
-        )
-    })?;
-    apply_update(fb, zip_path, start_total, opts, slot)?;
+    apply_update(
+        fb,
+        rest.first().map(String::as_str),
+        serial,
+        start_total,
+        opts,
+        slot,
+    )?;
     Ok(())
 }

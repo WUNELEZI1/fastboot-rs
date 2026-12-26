@@ -61,9 +61,9 @@ Options: `-w` / `-s SERIAL` / `-s tcp:HOST[:PORT]` / `-S SIZE[K|M|G]` / `--force
 | Unknown status code | `FAILED (Device sent unknown status code: MORE)` without a `remote:` wrapper |
 | `boot` | Builds the boot image host-side with mkbootimg semantics, then sends `boot:<size>:0:0` |
 | `reboot` / `reboot-*` / `continue` | Prints the step label, waits for the response, and exits 1 on `FAILED` or a dropped link (AOSP `RawCommand`) |
-| `update ZIP` | Reads `android-info.txt` for the product check, flashes each `*.img` in the zip |
+| `update ZIP` | AOSP-aligned flow: `android-info.txt` requirements, slot activation, snapshot cancel, fixed image order, `super_empty.img` → `update-super` (fastbootd), defaults to `update.zip` |
 | `format[:FS[:SIZE]]` | Device-side format; falls back to a minimal self-built ext4/f2fs image |
-| `-s tcp:HOST[:PORT]` | Exchanges the bare `FB01` init message, like official TCP fastboot |
+| `-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]` | TCP exchanges the bare `FB01` init message; UDP implements the AOSP query/init/retransmit protocol |
 
 ## Quick start
 
@@ -160,13 +160,11 @@ and `continue`. Tagged releases are handled by `release.yml` and remain build-an
 ## Requirements
 
 - Windows 10/11, x86 or x64.
-- A device in fastboot mode, or a TCP fastboot endpoint (`-s tcp:HOST[:PORT]`).
+- A device in fastboot mode, or a TCP/UDP fastboot endpoint (`-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]`).
 
 ## Known boundaries
 
-- Windows only; `udp:` transport is not supported (explicit error).
-- `update` is simplified: flashes each `*.img` in the zip. Official iterates all partitions and
-  handles super / snapshot / slot switching, so the action sequence differs (`XFAIL` in parity).
+- Windows only.
 - `format` writes a minimal filesystem prefix generated locally; official calls `mke2fs` /
   `make_f2fs` from platform-tools. Device-side actions are equivalent (download + flash) but the
   download size differs (`XFAIL`).

@@ -16,6 +16,7 @@ mod image;
 mod logical;
 mod query;
 mod transfer;
+mod update;
 
 pub(crate) use flows::wipe_data;
 
@@ -56,7 +57,7 @@ pub(crate) fn dispatch(
     sub: &str,
     rest: &[String],
     slot: &Option<String>,
-    _serial: &Option<String>,
+    serial: &Option<String>,
     start_total: Instant,
     opts: DispatchOpts<'_>,
 ) -> Result<()> {
@@ -87,9 +88,9 @@ pub(crate) fn dispatch(
         "stage" => transfer::stage(fb, sub, rest, start_total),
         "get_staged" => transfer::get_staged(fb, rest, start_total),
         "upload" | "fetch" => transfer::upload(fb, sub, rest, slot, start_total),
-        "flashall" => image::flashall(fb, slot, &opts, start_total),
+        "flashall" => image::flashall(fb, rest, serial, slot, &opts, start_total),
         "wipe-super" => logical::wipe_super(fb, rest, start_total),
-        "update" => image::update(fb, rest, slot, &opts, start_total),
+        "update" => image::update(fb, rest, serial, slot, &opts, start_total),
         "update-super" => logical::update_super(fb, rest, start_total),
         "gsi" => logical::gsi(fb, rest, start_total),
         "snapshot-update" => logical::snapshot_update(fb, rest, start_total),

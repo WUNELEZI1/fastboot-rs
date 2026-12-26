@@ -59,6 +59,8 @@ enum Transport {
     },
     /// Fastboot over TCP (official `-s tcp:HOST[:PORT]`).
     Tcp(crate::fastboot_tcp::TcpFastboot),
+    /// Fastboot over UDP (official `-s udp:HOST[:PORT]`).
+    Udp(crate::fastboot_udp::UdpFastboot),
 }
 
 unsafe impl Send for Transport {}
@@ -68,8 +70,8 @@ impl Drop for Transport {
     fn drop(&mut self) {
         unsafe {
             match self {
-                // TcpFastboot closes its socket on drop; nothing extra to do.
-                Transport::Tcp(_) => {}
+                // Network transports close their sockets on drop.
+                Transport::Tcp(_) | Transport::Udp(_) => {}
                 Transport::Composite {
                     interface,
                     read_pipe,
@@ -177,10 +179,19 @@ impl FastbootClient {
         out
     }
 
-    /// Connect to a network device (official `-s tcp:HOST[:PORT]`). `udp:` is explicitly unsupported.
+    /// Connect to a network device (official `-s tcp:HOST[:PORT]` or `udp:HOST[:PORT]`).
     pub fn connect_tcp(spec: &str) -> Result<Self> {
         if spec.starts_with("udp:") {
-            return Err(crate::fastboot_tcp::unsupported_udp(spec));
+            let (host, port) = crate::fastboot_udp::parse_udp_spec(spec)?;
+            let u = crate::fastboot_udp::UdpFastboot::connect(&host, port)?;
+            return Ok(Self {
+                transport: Transport::Udp(u),
+                max_out: 8192,
+                max_in: 1 << 20,
+                max_download: None,
+                vid: 0,
+                pid: 0,
+            });
         }
         let (host, port) = crate::fastboot_tcp::parse_tcp_spec(spec)?;
         let t = crate::fastboot_tcp::TcpFastboot::connect(&host, port)?;
@@ -222,6 +233,9 @@ impl FastbootClient {
                 }
                 Transport::Tcp(t) => {
                     t.send(data)?;
+                }
+                Transport::Udp(u) => {
+                    u.send(data)?;
                 }
                 Transport::WinUsb {
                     handle, write_pipe, ..
@@ -265,6 +279,7 @@ impl FastbootClient {
         unsafe {
             match &mut self.transport {
                 Transport::Tcp(t) => return t.read_response(),
+                Transport::Udp(u) => return u.read_response(),
                 Transport::Composite { read_pipe, .. } => {
                     if ReadFile(
                         *read_pipe,
@@ -365,6 +380,9 @@ impl FastbootClient {
             match &mut self.transport {
                 Transport::Tcp(t) => {
                     t.close();
+                }
+                Transport::Udp(u) => {
+                    u.close();
                 }
                 Transport::WinUsb { interface, .. } => {
                     // After an offline command the device is often in a surprise-removed state, where WinUsb_Free may block or

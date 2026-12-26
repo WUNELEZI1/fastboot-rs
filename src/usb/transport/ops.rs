@@ -55,7 +55,7 @@ impl FastbootClient {
 
     /// Run snapshot-update (`cancel` / `merge`).
     pub fn snapshot_update(&mut self, action: &str) -> Result<()> {
-        let cmd = format!("snapshot-update {action}");
+        let cmd = format!("snapshot-update:{action}");
         self.send_data(cmd.as_bytes())?;
         loop {
             let resp = self.read_raw()?;

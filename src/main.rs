@@ -32,6 +32,7 @@ mod device;
 mod error;
 mod ext4;
 mod fastboot_tcp;
+mod fastboot_udp;
 mod flash;
 mod fstoolkit;
 mod i18n;

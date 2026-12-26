@@ -146,8 +146,9 @@ ACTION_PREFIXES = (
 XFAIL = {
     "format:ext4:100M": "Official fastboot calls bundled mke2fs/make_f2fs to produce a full image; "
                         "this tool writes a minimal filesystem prefix, so the download size differs",
-    "update zip": "Official update iterates all partitions and handles super/snapshot/slot switching; "
-                  "this implementation flashes each *.img in the zip",
+    "update zip": "Official fastboot performs an optional super-partition fetch probe "
+                  "(fetch:super:...) before each image; fastboot-rs skips this probe and "
+                  "sends the same slot/update/flash actions",
 }
 
 

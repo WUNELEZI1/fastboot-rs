@@ -62,9 +62,9 @@ Android Things: stage IN_FILE | get_staged OUT_FILE
 | Неизвестный код статуса | `FAILED (Device sent unknown status code: MORE)` без обёртки `remote:` |
 | `boot` | Собирает boot-образ на хосте по семантике mkbootimg и отправляет `boot:<size>:0:0` |
 | `reboot` / `reboot-*` / `continue` | Печатает метку шага, ждёт ответ и завершается с кодом 1 при `FAILED` или обрыве связи (AOSP `RawCommand`) |
-| `update ZIP` | Читает `android-info.txt` для проверки product и прошивает каждый `*.img` из zip |
+| `update ZIP` | Поток как в AOSP: проверка `android-info.txt`, активация слота, отмена snapshot, фиксированный порядок образов, `super_empty.img` → `update-super` (fastbootd); по умолчанию `update.zip` |
 | `format[:FS[:SIZE]]` | format на устройстве; иначе — минимальный собственный образ ext4/f2fs |
-| `-s tcp:HOST[:PORT]` | Обменивается «голым» сообщением `FB01`, как официальный TCP fastboot |
+| `-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]` | TCP обменивается «голым» `FB01`; UDP реализует протокол AOSP с query/init/ретрансмиссией |
 
 ## Быстрый старт
 
@@ -162,14 +162,11 @@ Windows (`windows-test`, включая `tests/tcp_e2e.rs` — реальный 
 ## Требования
 
 - Windows 10/11, x86 или x64.
-- Устройство в режиме fastboot либо TCP-эндпоинт fastboot (`-s tcp:HOST[:PORT]`).
+- Устройство в режиме fastboot либо TCP/UDP-эндпоинт fastboot (`-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]`).
 
 ## Известные ограничения
 
-- Только Windows; транспорт `udp:` не поддерживается (явная ошибка).
-- `update` упрощён: прошивает каждый `*.img` из zip. Официальный инструмент обходит все
-  разделы и обрабатывает super / snapshot / переключение слотов, поэтому последовательность
-  действий отличается (`XFAIL`).
+- Только Windows.
 - `format` записывает минимальный префикс файловой системы, созданный локально; официальный
   вызывает `mke2fs` / `make_f2fs` из platform-tools. Действия на устройстве эквивалентны
   (download + flash), но размер download отличается (`XFAIL`).

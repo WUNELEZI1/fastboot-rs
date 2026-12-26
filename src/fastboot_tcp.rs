@@ -7,7 +7,7 @@
 //!
 //! This matches AOSP `fastboot/tcp.cpp` `TcpTransport::Write/Read`: commands carry no NUL
 //! terminator (the header gives the length), while response text inside the payload (`OKAY...`) keeps its trailing NUL.
-//! UDP is handled by [`unsupported_udp`].
+//! UDP has its own module in [`crate::fastboot_udp`].
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -57,13 +57,6 @@ pub fn parse_tcp_spec(spec: &str) -> Result<(String, u16)> {
         }
         None => Ok((rest.to_string(), DEFAULT_TCP_PORT)),
     }
-}
-
-/// UDP is not implemented: fail loudly instead of silently.
-pub fn unsupported_udp(spec: &str) -> Error {
-    Error::msg(format!(
-        "UDP transport is not supported ({spec}); use tcp:HOST[:PORT] or USB instead"
-    ))
 }
 
 /// TCP transport: all messages are length-framed (only the `FB01` handshake is a bare 4 bytes).
@@ -198,7 +191,6 @@ mod tests {
             ("::1".into(), 6000)
         );
         assert!(parse_tcp_spec("usb:1").is_err());
-        assert!(unsupported_udp("udp:1.2.3.4:5").to_string().contains("UDP"));
     }
 
     // ---- minimal test server: AOSP-compatible length framing ----

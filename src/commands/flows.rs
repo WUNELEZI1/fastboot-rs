@@ -7,12 +7,13 @@ use std::time::Instant;
 
 use crate::device::FastbootClient;
 use crate::error::Result;
-use crate::flash::{
-    flash_data, flash_image, maybe_rewrite_vbmeta, resolve_image, resolve_partition,
-};
+use crate::flash::{flash_image, maybe_rewrite_vbmeta, resolve_image};
 use crate::i18n;
 use crate::ui::step_label;
 
+use super::update::{
+    cancel_snapshot_if_needed, check_requirements, set_active_slot, update_super_task,
+};
 use super::{CmdOutcome, DispatchOpts, run_command};
 
 /// `flashall`: scan `$ANDROID_PRODUCT_OUT` (or the CWD when unset),
@@ -21,6 +22,7 @@ use super::{CmdOutcome, DispatchOpts, run_command};
 /// vbmeta flag changes, and `-w` data wiping.
 pub(super) fn flash_all(
     fb: &mut FastbootClient,
+    serial: &Option<String>,
     slot: &Option<String>,
     start_total: Instant,
     opts: &DispatchOpts<'_>,
@@ -51,36 +53,13 @@ pub(super) fn flash_all(
         );
     }
 
-    // 3) android-info.txt check (simplified: match require product=...; skip when absent)
+    // 3) android-info.txt is required by official flashall, then check requirements.
     let info_path = dir.join("android-info.txt");
-    if info_path.is_file()
-        && let Ok(text) = fs::read_to_string(&info_path)
-    {
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("require ")
-                && let Some(eq) = rest.find('=')
-            {
-                let var = rest[..eq].trim();
-                let vals: Vec<&str> = rest[eq + 1..].split('|').collect();
-                if var == "product" && !vals.is_empty() {
-                    let device_product = fb
-                        .get_var("product")
-                        .unwrap_or_else(|_| "unknown".to_string());
-                    let device_product = device_product.trim();
-                    if !vals.iter().any(|v| v.trim() == device_product) {
-                        bail!(
-                            "{}",
-                            i18n::text_args(
-                                "product_mismatch",
-                                &[&format!("{vals:?}"), device_product]
-                            )
-                        );
-                    }
-                }
-            }
-        }
-    }
+    let info_text =
+        fs::read_to_string(&info_path).map_err(|_| anyhow!("could not read android-info.txt"))?;
+    check_requirements(fb, &info_text, opts.force)?;
+    set_active_slot(fb, slot)?;
+    cancel_snapshot_if_needed(fb);
 
     // 3) Official flash order (CollectTasksFromImageList)
     let boot_images = [
@@ -137,40 +116,16 @@ pub(super) fn flash_all(
         flash_image(fb, &partition, &data, start_total)?;
     }
 
-    // 3a.5) sync the super partition (official UpdateSuperTask): flash super.img / super_empty.img when present
-    let super_img = ["super.img", "super_empty.img"]
-        .iter()
-        .map(|n| dir.join(n))
-        .find(|p| p.is_file());
-    if let Some(super_path) = super_img {
-        println!("--------------------------------------------");
-        println!("Flashing super");
-        let data = fs::read(&super_path).map_err(|e| {
+    // 3a.5) UpdateSuperTask: download super_empty.img and send update-super:<name>[:wipe].
+    let super_empty = dir.join("super_empty.img");
+    if super_empty.is_file() {
+        let data = fs::read(&super_empty).map_err(|e| {
             anyhow!(
                 "{}",
                 i18n::text_args("read_super_failed", &[&e.to_string()])
             )
         })?;
-        let start_cmd = Instant::now();
-        match fb.update_super(&data) {
-            Ok(()) => {
-                println!(
-                    "{}",
-                    crate::log::green(&format!(
-                        "OKAY [{:7.3}s]",
-                        start_cmd.elapsed().as_secs_f64()
-                    ))
-                );
-                println!(
-                    "Finished. Total time: {:.3}s",
-                    start_total.elapsed().as_secs_f64()
-                );
-            }
-            Err(e) => {
-                eprintln!("FAILED (remote: '{e}')");
-                process::exit(1);
-            }
-        }
+        update_super_task(fb, serial, &data, opts.wipe, start_total)?;
     }
 
     // 3b) flash OS partitions
@@ -191,11 +146,6 @@ pub(super) fn flash_all(
             )
         })?;
         flash_image(fb, &partition, &data, start_total)?;
-    }
-
-    // 4) -w: wipe user data
-    if opts.wipe {
-        wipe_data(fb, start_total)?;
     }
 
     println!("--------------------------------------------");
@@ -255,66 +205,6 @@ pub(crate) fn wipe_data(fb: &mut FastbootClient, start_total: Instant) -> Result
     if failed {
         // Matches native -w: return a non-zero code when a step failed, without extra error text here.
         process::exit(1);
-    }
-    Ok(())
-}
-
-/// `update ZIP`: flash from a full OTA zip.
-pub(super) fn apply_update(
-    fb: &mut FastbootClient,
-    zip_path: &str,
-    start_total: Instant,
-    opts: &DispatchOpts<'_>,
-    slot: &Option<String>,
-) -> Result<()> {
-    use crate::fstoolkit::archive::zip::ZipArchive;
-    use crate::fstoolkit::io::MemImage;
-
-    let raw = fs::read(zip_path)
-        .map_err(|e| anyhow!("{}", i18n::text_args("read_file_failed", &[&e.to_string()])))?;
-    let mut mem = MemImage::new(&raw);
-    let zip = ZipArchive::open(&mut mem).map_err(|e| anyhow!("failed to parse update.zip: {e}"))?;
-
-    // android-info.txt: print product/version so users can check the package matches (not enforced).
-    if zip.find("android-info.txt").is_some()
-        && let Ok(info) = zip.read(&mut mem, "android-info.txt", true)
-    {
-        {
-            let text = String::from_utf8_lossy(&info);
-            for line in text.lines() {
-                let line = line.trim();
-                if let Some((k, v)) = line.split_once('=') {
-                    let k = k.trim();
-                    if k == "product" || k == "version" || k == "board" {
-                        eprintln!("{k}: {}", v.trim());
-                    }
-                }
-            }
-        }
-    }
-
-    // Traditional package: map partitions by *.img filename.
-    let mut flashed = 0usize;
-    let names: Vec<String> = zip.names().into_iter().map(str::to_string).collect();
-    for name in names {
-        let Some(stem) = name.strip_suffix(".img") else {
-            continue;
-        };
-        if stem.is_empty() || stem.contains('/') {
-            continue;
-        }
-        let data = zip
-            .read(&mut mem, &name, true)
-            .map_err(|e| anyhow!("failed to read {name}: {e}"))?;
-        let target = resolve_partition(fb, stem, slot);
-        flash_data(fb, &target, &data, start_total)?;
-        flashed += 1;
-    }
-    if flashed == 0 {
-        bail!("no flashable *.img or payload.bin found in update.zip");
-    }
-    if !opts.skip_reboot {
-        let _ = fb.command("reboot");
     }
     Ok(())
 }

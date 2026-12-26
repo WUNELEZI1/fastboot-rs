@@ -60,9 +60,9 @@ Android Things: stage IN_FILE | get_staged OUT_FILE
 | 未知状态码 | `FAILED (Device sent unknown status code: MORE)`（无 `remote:` 包装） |
 | `boot` | 主机侧按 mkbootimg 语义打包后发送 `boot:<size>:0:0` |
 | `reboot` / `reboot-*` / `continue` | 打印步骤标签并等待响应，`FAILED` 或连接断开时退出码 1（AOSP `RawCommand`） |
-| `update ZIP` | 读 `android-info.txt` 校验 product，按 zip 内 `*.img` 逐分区刷写 |
+| `update ZIP` | 对齐 AOSP：`android-info.txt` 需求检查、激活槽位、取消快照合并、固定镜像顺序、`super_empty.img` → `update-super`（fastbootd）；缺省使用 `update.zip` |
 | `format[:FS[:SIZE]]` | 设备端 format；不支持时回退为自研最小 ext4/f2fs 镜像 |
-| `-s tcp:HOST[:PORT]` | 先交换裸 `FB01` 初始化消息，与官方 TCP fastboot 一致 |
+| `-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]` | TCP 交换裸 `FB01` 初始化消息；UDP 实现 AOSP 的查询/初始化/重传协议 |
 
 ## 快速开始
 
@@ -157,13 +157,11 @@ Windows x64/x86 构建，以及 U-Boot e2e 任务（`u-boot-e2e`）：`scripts/u
 ## 环境要求
 
 - Windows 10/11，x86 或 x64。
-- 处于 fastboot 模式的设备，或 TCP fastboot 端点（`-s tcp:HOST[:PORT]`）。
+- 处于 fastboot 模式的设备，或 TCP/UDP fastboot 端点（`-s tcp:HOST[:PORT]` / `-s udp:HOST[:PORT]`）。
 
 ## 已知边界
 
-- 仅支持 Windows；不支持 `udp:` 传输（明确报错）。
-- `update` 为简化实现：按 zip 内 `*.img` 逐分区刷写。官方会遍历全部分区并处理
-  super / snapshot / 槽位切换，因此动作序列存在差异（对照测试标为 `XFAIL`）。
+- 仅支持 Windows。
 - `format` 写本地生成的最小文件系统前缀；官方调用 platform-tools 的 `mke2fs` /
   `make_f2fs`。设备侧动作等价（download + flash），但 download 尺寸不同（`XFAIL`）。
 - `--slot all` / `--slot other` 不重复查询 `slot-count` / `has-slot`，动作序列与官方一致。
