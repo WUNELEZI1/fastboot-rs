@@ -6,8 +6,8 @@
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64%20%C2%B7%20Linux%20%C2%B7%20macOS-blue.svg)](#требования)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#зависимости)
-[![Tests](https://img.shields.io/badge/tests-50%20passing-success.svg)](#тестирование)
+[![Dependencies](https://img.shields.io/badge/dependencies-fs_toolkit%20%2B%20nusb-blue.svg)](#зависимости)
+[![Tests](https://img.shields.io/badge/tests-22%20passing-success.svg)](#тестирование)
 
 **Языки:** [English](README.md) · [简体中文](README.zh-CN.md) · Русский
 
@@ -21,11 +21,13 @@
 `FAILED (remote: '...')`. При этом:
 
 - **Один файл.** Около **458 КБ** (официальный android-tools-fastboot 34.0.4 — ~494 КБ).
-- **Без зависимостей.** Дерево зависимостей содержит только сам пакет. Вызовы Win32 объявлены
-  вручную в `src/winapi.rs` (`extern "system"`); нет каталога vendor и не нужен индекс
-  crates.io. `cargo build` полностью работает офлайн.
-- **Всё реализовано здесь.** Win32 FFI, разбор CLI, слой ошибок, кодек sparse, минимальные
-  образы ext4/f2fs, сборка boot-образа, zip/deflate и TCP-транспорт.
+- **Без сторонних crate из реестра в Windows; офлайн на всех платформах.** Вызовы Win32
+  объявлены вручную в `src/winapi.rs` (`extern "system"`). Файловые системы и образы берутся из
+  соседнего [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs); Linux/macOS
+  дополнительно используют vendored `nusb`. При наличии `../fs_toolkit-rs` и `vendor/` сборка
+  полностью офлайн.
+- **Тонкий слой прошивки.** Win32 FFI, разбор CLI, слой ошибок, протокол fastboot, логика слотов
+  и образов, сборка boot-образа и TCP/UDP-транспорты находятся здесь.
 
 ## Команды
 
@@ -88,8 +90,7 @@ fastboot-rs.exe --slot all flash system system.img
 | `src/winapi.rs` | Собственные FFI Win32 (SetupAPI / WinUSB / kernel32) с проверками раскладки при компиляции |
 | `src/usb/` | Бэкенды Windows WinUSB / `androidusb.sys` и Linux/macOS `nusb` (интерфейсы FF/42/03) |
 | `src/fastboot_tcp.rs` | Fastboot over TCP: «голое» рукопожатие `FB01` и 8-байтовые big-endian кадры |
-| `src/ext4.rs` | Минимальный генератор образа ext4 (запасной путь `format`) |
-| `src/fstoolkit/` | Встроенный набор инструментов (взят из [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs), MIT): sparse, bootimg, f2fs, zip/deflate |
+| зависимость `fs-toolkit` | Соседний [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs): sparse, bootimg, минимальные ext4/f2fs, zip/deflate, AVB, `android-info.txt` |
 
 ## Сборка
 
@@ -109,10 +110,8 @@ cargo +nightly build --release --target i686-pc-windows-gnu     # 32 бита
 
 ### Зависимости
 
-```console
-$ cargo tree
-fastboot-rs v0.1.0 (~/fastboot-rs)
-```
+`fs-toolkit` берётся из соседнего `../fs_toolkit-rs`. В Windows других сторонних crate нет;
+Linux/macOS дополнительно используют `nusb` с vendored зависимостями (без C-библиотек).
 
 ### Профиль release
 
@@ -130,7 +129,7 @@ strip = "symbols"
 ```bash
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --target x86_64-pc-windows-gnu --all-targets --offline -- -D warnings
-cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 31 тест
+cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 22 теста
 ```
 
 `tests/parity/` сравнивает с официальным бинарником, используя минимальный fastboot-сервер,

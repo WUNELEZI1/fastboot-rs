@@ -6,8 +6,8 @@
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64%20%C2%B7%20Linux%20%C2%B7%20macOS-blue.svg)](#requirements)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#dependencies)
-[![Tests](https://img.shields.io/badge/tests-50%20passing-success.svg)](#testing)
+[![Dependencies](https://img.shields.io/badge/dependencies-fs_toolkit%20%2B%20nusb-blue.svg)](#dependencies)
+[![Tests](https://img.shields.io/badge/tests-22%20passing-success.svg)](#testing)
 
 **Languages:** English · [简体中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -20,12 +20,13 @@ is a drop-in replacement that matches its **commands, options, help text and out
 verbatim** — including column alignment and `FAILED (remote: '...')` wording — while being:
 
 - **Single-file.** About **458 KB** (official android-tools-fastboot 34.0.4 is ~494 KB).
-- **Windows zero-dependency; offline everywhere.** On Windows the dependency tree contains only
-  this package: Win32 calls are declared by hand in `src/winapi.rs` (`extern "system"`). Linux and
-  macOS use the vendored pure-Rust `nusb` crate for USB. All dependencies are vendored, so builds
-  work fully offline on every platform.
-- **Self-implemented end to end.** Win32 FFI, CLI parser, error layer, sparse codec, minimal
-  ext4/f2fs images, boot image builder, zip/deflate and the TCP transport all live here.
+- **No third-party Windows registry crates; offline everywhere.** Win32 calls are declared by hand
+  in `src/winapi.rs` (`extern "system"`). Filesystem/image codecs come from the shared sibling
+  [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs) crate; Linux and macOS additionally
+  use the vendored pure-Rust `nusb` crate for USB. With `../fs_toolkit-rs` and `vendor/` present,
+  builds work fully offline on every platform.
+- **Thin flashing layer.** Win32 FFI, CLI parser, error layer, fastboot protocol, slot/image
+  orchestration, boot-image assembly and the TCP/UDP transports live here.
 
 ## Commands
 
@@ -88,8 +89,7 @@ fastboot-rs.exe --slot all flash system system.img
 | `src/winapi.rs` | Self-declared Win32 FFI (SetupAPI / WinUSB / kernel32) with compile-time layout assertions |
 | `src/usb/` | Windows WinUSB / `androidusb.sys` backend plus Linux/macOS `nusb` backend (FF/42/03 interface detection) |
 | `src/fastboot_tcp.rs` | Fastboot over TCP: bare `FB01` handshake plus 8-byte big-endian length frames |
-| `src/ext4.rs` | Minimal ext4 image generator (the `format` fallback) |
-| `src/fstoolkit/` | Embedded toolkit (absorbed from [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs), MIT): sparse, bootimg, f2fs format, zip/deflate |
+| `fs-toolkit` dependency | Shared sibling [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs): sparse, bootimg, minimal ext4/f2fs, zip/deflate, AVB, `android-info.txt` |
 
 ## Building
 
@@ -112,8 +112,9 @@ The binary imports only system DLLs: `kernel32`, `setupapi`, `winusb`, `cfgmgr32
 
 ### Dependencies
 
-Windows: no third-party crates. Linux/macOS: `nusb` plus its vendored transitive dependencies
-(no C library required). All crates live in `vendor/` for offline builds.
+`fs-toolkit` is consumed from the sibling `../fs_toolkit-rs` checkout. Windows has no other
+third-party crates. Linux/macOS additionally use `nusb` plus its vendored transitive dependencies
+(no C library required); those crates live in `vendor/` for offline builds.
 
 ### Release profile
 
@@ -131,7 +132,7 @@ strip = "symbols"
 ```bash
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --target x86_64-pc-windows-gnu --all-targets --offline -- -D warnings
-cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 43 tests (unit + TCP/update/UDP e2e)
+cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 22 tests (unit + TCP/update/UDP e2e)
 ```
 
 `tests/parity/` compares against the official binary using a minimal fastboot server that

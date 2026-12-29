@@ -19,7 +19,10 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - `update` defaults to `update.zip` when no filename is given, matching official fastboot.
 - Internal modules split by responsibility; CLI output is unchanged.
-- Vendored `nusb` (non-Windows only); Windows builds still compile with zero third-party crates.
+- Vendored `nusb` (non-Windows only); Windows builds still use no third-party registry crates.
+- Filesystem/image handling (sparse, bootimg, minimal ext4/f2fs, zip/deflate, AVB,
+  `android-info.txt`) now comes from the shared `fs_toolkit-rs` sibling crate; the embedded
+  toolkit copy and minimal ext4 module were removed.
 - CI gained macOS tests and releases now publish Windows, Linux and macOS binaries.
 
 ### Fixed

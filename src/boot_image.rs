@@ -19,7 +19,7 @@ pub(crate) fn parse_os_version_field(v: Option<&str>) -> Result<u32> {
         .map_err(|_| anyhow!("invalid --os-version: {v}"))?;
     let b: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
     let c: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-    Ok(((a & 0x7f) << 14) | ((b & 0x7f) << 7) | (c & 0x7f))
+    Ok(fs_toolkit::image::bootimg::encode_os_version(a, b, c))
 }
 
 /// Parse `--os-patch-level YYYY-MM-DD` into ((year-2000)<<4)|month.
@@ -32,7 +32,7 @@ pub(crate) fn parse_os_patch_level(v: Option<&str>) -> Result<u32> {
         .parse()
         .map_err(|_| anyhow!("invalid --os-patch-level: {v}"))?;
     let m: u32 = parts.next().unwrap_or("1").parse().unwrap_or(1);
-    Ok((((y.saturating_sub(2000)) & 0x7f) << 4) | (m & 0xf))
+    Ok(fs_toolkit::image::bootimg::encode_os_patch_level(y, m))
 }
 
 /// Build a boot image with official mkbootimg semantics (for `flash:raw`).
@@ -42,7 +42,7 @@ pub(crate) fn build_boot_image(
     ramdisk: &[u8],
     second: &[u8],
 ) -> Result<Vec<u8>> {
-    use crate::fstoolkit::image::bootimg::{self, BootHeader, Part, Version};
+    use fs_toolkit::image::bootimg::{self, BootHeader, Part, Version};
 
     let version = match opts.header_version.as_deref() {
         Some(v) => {
@@ -95,7 +95,7 @@ pub(crate) fn build_boot_image(
         name: String::new(),
         cmdline: opts.cmdline.clone().unwrap_or_default(),
         extra_cmdline: String::new(),
-        os_version: (os_version << 11) | os_patch,
+        os_version: fs_toolkit::image::bootimg::compose_boot_os_version(os_version, os_patch),
         kernel_addr: (base + kernel_offset) as u32,
         ramdisk_addr: (base + ramdisk_offset) as u32,
         second_addr: (base + SECOND_OFFSET) as u32,
@@ -167,8 +167,8 @@ mod tests {
         let base = Some("0x10000000".to_string());
         let o = opts(&base, &cmd, &None, &None, &None);
         let img = build_boot_image(&o, &kernel, &ramdisk, &[]).unwrap();
-        let h = crate::fstoolkit::image::bootimg::parse_header(&img).unwrap();
-        assert_eq!(h.version, crate::fstoolkit::image::bootimg::Version::V0);
+        let h = fs_toolkit::image::bootimg::parse_header(&img).unwrap();
+        assert_eq!(h.version, fs_toolkit::image::bootimg::Version::V0);
         assert_eq!(h.page_size, 2048);
         assert_eq!(h.kernel.size, 4096);
         assert_eq!(h.ramdisk.size, 2048);
@@ -185,8 +185,8 @@ mod tests {
         let ps = Some("4096".to_string());
         let o = opts(&None, &None, &ps, &hv, &None);
         let img = build_boot_image(&o, &kernel, &ramdisk, &[]).unwrap();
-        let h = crate::fstoolkit::image::bootimg::parse_header(&img).unwrap();
-        assert_eq!(h.version, crate::fstoolkit::image::bootimg::Version::V4);
+        let h = fs_toolkit::image::bootimg::parse_header(&img).unwrap();
+        assert_eq!(h.version, fs_toolkit::image::bootimg::Version::V4);
         assert_eq!(h.page_size, 4096);
         assert_eq!(h.kernel.size, 1024);
         assert_eq!(h.ramdisk.size, 512);

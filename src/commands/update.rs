@@ -104,72 +104,48 @@ pub(super) fn cancel_snapshot_if_needed(fb: &mut FastbootClient) {
 /// Parse an AOSP `android-info.txt` and verify requirements. `force` downgrades
 /// failures to warnings (`--force`).
 pub(super) fn check_requirements(fb: &mut FastbootClient, text: &str, force: bool) -> Result<()> {
+    use fs_toolkit::image::android_info::{RequirementKind, parse};
+
+    let info = parse(text);
     let product = fb.get_var("product").unwrap_or_default();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
+    let product = product.trim().to_string();
+    for issue in &info.issues {
+        eprintln!("android-info.txt syntax error: {}", issue.text);
+    }
+    for req in &info.requirements {
+        if !req.applies_to_product(&product) {
             continue;
         }
-        let (invert, spec): (bool, String) = if let Some(rest) = line.strip_prefix("require ") {
-            (false, rest.to_string())
-        } else if let Some(rest) = line.strip_prefix("reject ") {
-            (true, rest.to_string())
-        } else if let Some(rest) = line.strip_prefix("require-for-product:") {
-            let mut parts = rest.split_whitespace();
-            let want = parts.next().unwrap_or_default();
-            let rest = parts.collect::<Vec<_>>().join(" ");
-            if want != product.trim() {
-                continue;
+        match &req.kind {
+            RequirementKind::PartitionExists { partition } => {
+                let has = fb
+                    .get_var(&format!("has-slot:{partition}"))
+                    .unwrap_or_default();
+                let has = has.trim();
+                let exists = has == "yes" || has == "no";
+                let ok = if req.reject { !exists } else { exists };
+                if !ok {
+                    if force {
+                        eprintln!("requirements not met! but proceeding due to --force");
+                    } else {
+                        bail!("device doesn't have required partition {}!", partition);
+                    }
+                }
             }
-            (false, rest)
-        } else {
-            // Non-requirement lines (e.g. "product: x") are ignored like AOSP syntax errors.
-            continue;
-        };
-        let Some((key, values)) = spec.split_once('=') else {
-            eprintln!("android-info.txt syntax error: {line}");
-            continue;
-        };
-        let key = key.trim();
-        let key = if key == "board" { "product" } else { key };
-        let options: Vec<String> = values
-            .split('|')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if key == "partition-exists" {
-            let Some(part) = options.first() else {
-                continue;
-            };
-            let has = fb.get_var(&format!("has-slot:{part}")).unwrap_or_default();
-            let has = has.trim();
-            if has != "yes" && has != "no" {
-                bail!("device doesn't have required partition {}!", part);
-            }
-            continue;
-        }
-        let current = fb.get_var(key).unwrap_or_default();
-        let current = current.trim();
-        let mut matched = false;
-        for opt in &options {
-            if opt == current
-                || (opt.ends_with('*') && current.starts_with(&opt[..opt.len().saturating_sub(1)]))
-            {
-                matched = true;
-                break;
-            }
-        }
-        if invert {
-            matched = !matched;
-        }
-        if !matched {
-            if force {
-                eprintln!("requirements not met! but proceeding due to --force");
-            } else {
-                bail!(
-                    "requirements not met! Device {key} is '{current}', update requires {:?}",
-                    options
-                );
+            RequirementKind::Match { key, values } => {
+                let current = fb.get_var(key).unwrap_or_default();
+                let current = current.trim();
+                let matched = req.matches_value(current).unwrap_or(false);
+                if !matched {
+                    if force {
+                        eprintln!("requirements not met! but proceeding due to --force");
+                    } else {
+                        bail!(
+                            "requirements not met! Device {key} is '{current}', update requires {:?}",
+                            values
+                        );
+                    }
+                }
             }
         }
     }
@@ -178,8 +154,8 @@ pub(super) fn check_requirements(fb: &mut FastbootClient, text: &str, force: boo
 
 fn flash_zip_image<T: AsRef<[u8]>>(
     fb: &mut FastbootClient,
-    zip: &mut crate::fstoolkit::archive::zip::ZipArchive,
-    mem: &mut crate::fstoolkit::io::MemImage<T>,
+    zip: &mut fs_toolkit::archive::zip::ZipArchive,
+    mem: &mut fs_toolkit::io::MemImage<T>,
     image: (&str, &str),
     slot: &Option<String>,
     opts: &DispatchOpts<'_>,
@@ -244,8 +220,8 @@ pub(super) fn apply_update(
     opts: &DispatchOpts<'_>,
     slot: &Option<String>,
 ) -> Result<()> {
-    use crate::fstoolkit::archive::zip::ZipArchive;
-    use crate::fstoolkit::io::MemImage;
+    use fs_toolkit::archive::zip::ZipArchive;
+    use fs_toolkit::io::MemImage;
 
     let zip_path = zip_path.unwrap_or("update.zip");
     let raw = fs::read(zip_path)

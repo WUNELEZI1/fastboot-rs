@@ -6,8 +6,8 @@
 [![Rust](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x86%20%7C%20x64%20%C2%B7%20Linux%20%C2%B7%20macOS-blue.svg)](#环境要求)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#依赖)
-[![Tests](https://img.shields.io/badge/tests-50%20passing-success.svg)](#测试)
+[![Dependencies](https://img.shields.io/badge/dependencies-fs_toolkit%20%2B%20nusb-blue.svg)](#依赖)
+[![Tests](https://img.shields.io/badge/tests-22%20passing-success.svg)](#测试)
 
 **语言：** [English](README.md) · 简体中文 · [Русский](README.ru.md)
 
@@ -20,10 +20,12 @@
 `FAILED (remote: '...')` 文案——同时：
 
 - **单文件**：约 **458 KB**（官方 android-tools-fastboot 34.0.4 约 494 KB）。
-- **零依赖**：依赖树只有本包自身。Win32 调用在 `src/winapi.rs` 中手写声明
-  （`extern "system"`），没有 vendor 目录，也不需要 crates.io 索引，`cargo build` 完全离线可用。
-- **端到端自研**：Win32 FFI、CLI 解析、错误层、sparse 编解码、最小 ext4/f2fs 镜像、
-  boot 镜像构建、zip/deflate 与 TCP 传输全部在本仓库内。
+- **Windows 无第三方 registry crate，全平台可离线**：Win32 调用在 `src/winapi.rs` 中手写声明
+  （`extern "system"`）；文件系统/镜像编解码来自同级的共享
+  [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs)；Linux/macOS 另用 vendored 的
+  `nusb`。准备好 `../fs_toolkit-rs` 与 `vendor/` 后即可完全离线构建。
+- **薄刷写层**：Win32 FFI、CLI 解析、错误层、fastboot 协议、slot/镜像编排、boot 镜像组装、
+  TCP/UDP 传输都在本仓库内。
 
 ## 命令
 
@@ -86,8 +88,7 @@ fastboot-rs.exe --slot all flash system system.img
 | `src/winapi.rs` | 自写 Win32 FFI（SetupAPI / WinUSB / kernel32），含编译期布局断言 |
 | `src/usb/` | Windows WinUSB / `androidusb.sys` 后端与 Linux/macOS `nusb` 后端（FF/42/03 接口识别） |
 | `src/fastboot_tcp.rs` | Fastboot over TCP：裸 `FB01` 握手 + 8 字节大端长度帧 |
-| `src/ext4.rs` | 最小 ext4 镜像生成（`format` 回退路径） |
-| `src/fstoolkit/` | 内嵌工具链（源码吸收自 [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs)，MIT）：sparse、bootimg、f2fs format、zip/deflate |
+| `fs-toolkit` 依赖 | 同级共享 [fs_toolkit-rs](https://github.com/WUNELEZI1/fs_toolkit-rs)：sparse、bootimg、最小 ext4/f2fs、zip/deflate、AVB、`android-info.txt` |
 
 ## 构建
 
@@ -110,10 +111,8 @@ cargo +nightly build --release --target i686-pc-windows-gnu     # 32 位
 
 ### 依赖
 
-```console
-$ cargo tree
-fastboot-rs v0.1.0 (~/fastboot-rs)
-```
+`fs-toolkit` 来自同级 `../fs_toolkit-rs`。Windows 无其他第三方 crate；Linux/macOS 另用
+`nusb` 及其 vendored 传递依赖（无需 C 库），离线构建时全部就绪。
 
 ### release 配置
 
@@ -131,7 +130,7 @@ strip = "symbols"
 ```bash
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy --target x86_64-pc-windows-gnu --all-targets --offline -- -D warnings
-cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 43 个用例（单测 + TCP/update/UDP e2e）
+cargo +nightly test   --target x86_64-unknown-linux-gnu --offline   # 22 个用例（单测 + TCP/update/UDP e2e）
 ```
 
 `tests/parity/` 以官方二进制为基准，使用严格实现官方长度帧的最小 fastboot 服务端：

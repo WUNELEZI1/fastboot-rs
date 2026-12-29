@@ -5,9 +5,12 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-# Windows has zero third-party dependencies: Win32 calls are declared in
-# src/winapi.rs (extern "system"), image/filesystem handling is in-tree
-# (src/fstoolkit). Linux/macOS use nusb for the USB backend.
+# Shared Android filesystem/image/compression toolkit (local sibling checkout).
+fs-toolkit = { path = "../fs_toolkit-rs" }
+
+# Windows has no third-party registry dependencies: Win32 calls are declared in
+# src/winapi.rs (extern "system"), image/filesystem handling comes from the
+# sibling fs_toolkit-rs checkout. Linux/macOS also use nusb for the USB backend.
 
 [target.'cfg(not(windows))'.dependencies]
 nusb = "0.2.10"

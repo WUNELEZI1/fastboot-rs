@@ -28,7 +28,7 @@ pub(crate) fn flash_data(
     start_total: Instant,
 ) -> Result<()> {
     // Same as upstream: the label is aligned to column 51, then OKAY/FAILED is printed.
-    let is_sparse = crate::fstoolkit::image::sparse::SparseImage::parse(data).is_ok();
+    let is_sparse = fs_toolkit::image::sparse::SparseImage::parse(data).is_ok();
     let kb = data.len().div_ceil(1024);
     if is_sparse {
         step_label(&format!("Sending sparse '{partition}' (1/1) ({kb} KB)"));
@@ -75,7 +75,7 @@ pub(crate) fn flash_data(
 /// - sparse image -> sum of expanded bytes per chunk (Raw uses data length; Fill/DontCare use expanded size).
 /// - raw image -> file length.
 pub(crate) fn compute_flash_total(image_data: &[u8]) -> u64 {
-    match crate::fstoolkit::image::sparse::SparseImage::parse(image_data) {
+    match fs_toolkit::image::sparse::SparseImage::parse(image_data) {
         Ok(img) => img.expanded_size(),
         Err(_) => image_data.len() as u64,
     }
@@ -119,14 +119,8 @@ pub(crate) fn resolve_image(
 
 /// Apply --disable-verity / --disable-verification: patch the vbmeta flags field.
 ///
-/// In the AVB vbmeta header, flags is a **big-endian** u32 at offset **120** (bytes 120..124).
-/// Field layout (see AOSP `external/avb/libavb/avb_vbmeta_image.h`):
-///   magic[4]@0 + required_libavb_version_major(u32)@4 + _minor(u32)@8
-///   + authentication_data_block_size(u64)@12 + auxiliary_data_block_size(u64)@20
-///   + algorithm_type(u32)@28 + u64 offset fields@32..112 + rollback_index(u64)@112
-///   + **flags(u32)@120** + reserved0[4]@124 + release_string@128 ...
-///
-/// bit0 = HASHTREE_DISABLED (disable verity), bit1 = VERIFICATION_DISABLED (disable verification).
+/// The AVB header layout and flag bits live in `fs_toolkit::image::avb`; this wrapper keeps
+/// the fastboot-side logging and the historical "leave non-AVB / truncated input untouched" behavior.
 pub(crate) fn maybe_rewrite_vbmeta(
     mut data: Vec<u8>,
     disable_verity: bool,
@@ -135,23 +129,25 @@ pub(crate) fn maybe_rewrite_vbmeta(
     if !disable_verity && !disable_verification {
         return data;
     }
-    // Patch only AVB vbmeta images (magic "AVB0"); the header is 256 bytes and must at least cover flags (124 bytes).
-    if data.len() < 124 || &data[..4] != b"AVB0" {
-        return data;
+    if let Ok(Some(flags)) =
+        fs_toolkit::image::avb::set_disable_flags(&mut data, disable_verity, disable_verification)
+    {
+        eprintln!(
+            "{}",
+            i18n::text_args("vbmeta_flags", &[&format!("{flags:08x}")])
+        );
     }
-    let mut flags = u32::from_be_bytes([data[120], data[121], data[122], data[123]]);
-    if disable_verity {
-        flags |= 0x01;
-    }
-    if disable_verification {
-        flags |= 0x02;
-    }
-    data[120..124].copy_from_slice(&flags.to_be_bytes());
-    eprintln!(
-        "{}",
-        i18n::text_args("vbmeta_flags", &[&format!("{flags:08x}")])
-    );
     data
+}
+
+/// Parse a `partition-size` value: optional `0x` prefix or bare hex, matching bootloader
+/// responses such as MediaTek LK's unprefixed `1a638f8000`.
+pub(crate) fn parse_u64_hex(s: &str) -> std::result::Result<u64, std::num::ParseIntError> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16);
+    }
+    u64::from_str_radix(s, 16)
 }
 
 /// Merge the slot suffix into a partition name (slot=_a, partition=boot -> boot_a).
@@ -281,5 +277,13 @@ mod tests {
         assert_eq!(parse_size("1G").unwrap(), 1024 * 1024 * 1024);
         assert_eq!(parse_size("0x10000000").unwrap(), 0x1000_0000);
         assert!(parse_size("abc").is_err());
+    }
+
+    #[test]
+    fn parse_u64_hex_accepts_prefixed_and_bare_hex() {
+        assert_eq!(parse_u64_hex("0x1A638F8000").unwrap(), 0x001A_638F_8000);
+        assert_eq!(parse_u64_hex("1a638f8000").unwrap(), 0x001A_638F_8000);
+        assert_eq!(parse_u64_hex("80000").unwrap(), 0x8_0000);
+        assert_eq!(parse_u64_hex(" 0x280000000 ").unwrap(), 0x2_8000_0000);
     }
 }

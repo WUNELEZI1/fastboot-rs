@@ -12,7 +12,7 @@ impl FastbootClient {
         mut on_piece: Option<&mut dyn FnMut(PieceStage, usize, usize, usize)>,
     ) -> Result<()> {
         let block = self.safe_block_size();
-        match crate::fstoolkit::image::sparse::SparseImage::parse(image_data) {
+        match fs_toolkit::image::sparse::SparseImage::parse(image_data) {
             Ok(img) => {
                 self.maybe_resize_for_flash(partition, img.expanded_size())?;
                 let max = self.max_download_size();
@@ -39,7 +39,7 @@ impl FastbootClient {
                     Ok(())
                 }
             }
-            Err(crate::fstoolkit::image::sparse::SparseError::NotSparse) => {
+            Err(fs_toolkit::image::sparse::SparseError::NotSparse) => {
                 self.maybe_resize_for_flash(partition, image_data.len() as u64)?;
                 let data = self.trim_avb_footer(partition, image_data);
                 self.flash_raw(partition, data, block, progress)
@@ -151,7 +151,7 @@ impl FastbootClient {
     }
 
     /// Clear the GSI install state (fastbootd) by sending `gsi:wipe`.
-    /// Format a partition with self-contained ext4 / f2fs / raw images (see [`crate::ext4`] and `fstoolkit::fs::f2fs`).
+    /// Format a partition with ext4 / f2fs / raw images from [`fs_toolkit`].
     /// Format a partition. `size_override` comes from `format:FS:SIZE`; when None the device's
     /// `partition-size` is queried.
     pub fn format_partition(
@@ -164,7 +164,7 @@ impl FastbootClient {
             Some(v) => v,
             None => {
                 let size_str = self.get_var(&format!("partition-size:{partition}"))?;
-                crate::ext4::parse_u64_hex(&size_str)?
+                crate::flash::parse_u64_hex(&size_str)?
             }
         };
 
@@ -182,7 +182,7 @@ impl FastbootClient {
                     "filesystem: {} (partition: '{}', size: {} bytes)",
                     fstype, partition, size
                 );
-                let prefix = crate::ext4::create_minimal_ext4(size);
+                let prefix = fs_toolkit::fs::ext4::create_minimal_ext4(size);
                 self.flash_sparse_from_prefix(partition, &prefix)?;
             }
             "f2fs" => {
@@ -190,7 +190,7 @@ impl FastbootClient {
                     "filesystem: f2fs (partition: '{}', size: {} bytes)",
                     partition, size
                 );
-                let prefix = crate::fstoolkit::fs::f2fs::create_minimal_f2fs(size);
+                let prefix = fs_toolkit::fs::create_minimal_f2fs(size);
                 self.flash_sparse_from_prefix(partition, &prefix)?;
             }
             "raw" => {
@@ -225,7 +225,7 @@ impl FastbootClient {
     /// and downloads+flashes it; erasing would add a device round-trip).
     fn flash_sparse_from_prefix(&mut self, partition: &str, prefix: &[u8]) -> Result<()> {
         let mut sparse = Vec::new();
-        crate::fstoolkit::image::sparse::SparseImage::write_partition_sparse(
+        fs_toolkit::image::sparse::SparseImage::write_partition_sparse(
             prefix,
             4096,
             prefix.len() as u64,
@@ -254,15 +254,10 @@ impl FastbootClient {
         if (data.len() as u64) <= part_size {
             return data;
         }
-        let footer = &data[data.len() - 64..];
-        if &footer[0..4] != b"AVBf" {
+        let Ok(trimmed) = fs_toolkit::image::avb::trim_footer(data) else {
             return data;
-        }
-        let orig = u64::from_be_bytes([
-            footer[12], footer[13], footer[14], footer[15], footer[16], footer[17], footer[18],
-            footer[19],
-        ]);
-        if orig == 0 || orig > part_size || orig as usize >= data.len() {
+        };
+        if trimmed.is_empty() || trimmed.len() as u64 > part_size {
             return data;
         }
         // Same warning text as official fastboot (partition name without the slot suffix).
@@ -274,7 +269,7 @@ impl FastbootClient {
             "Warning: skip copying {base} image avb footer ({base} partition size: {part_size}, {base} image size: {}).",
             data.len()
         );
-        &data[..orig as usize]
+        trimmed
     }
 
     fn flash_raw(
@@ -298,7 +293,7 @@ impl FastbootClient {
     fn flash_sparse(
         &mut self,
         partition: &str,
-        img: &crate::fstoolkit::image::sparse::SparseImage<'_>,
+        img: &fs_toolkit::image::sparse::SparseImage<'_>,
         block: usize,
         progress: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
@@ -307,7 +302,7 @@ impl FastbootClient {
         }
         for chunk in img.chunks() {
             match chunk {
-                crate::fstoolkit::image::sparse::SparseChunk::Raw(d) => {
+                fs_toolkit::image::sparse::SparseChunk::Raw(d) => {
                     let mut off = 0;
                     while off < d.len() {
                         let n = (d.len() - off).min(block);
@@ -320,13 +315,13 @@ impl FastbootClient {
                         off += n;
                     }
                 }
-                crate::fstoolkit::image::sparse::SparseChunk::Fill { value, bytes } => {
+                fs_toolkit::image::sparse::SparseChunk::Fill { value, bytes } => {
                     self.download_fill(partition, value, bytes, block, progress.clone())?;
                 }
-                crate::fstoolkit::image::sparse::SparseChunk::DontCare(bytes) => {
+                fs_toolkit::image::sparse::SparseChunk::DontCare(bytes) => {
                     self.download_zero(partition, bytes, block, progress.clone())?;
                 }
-                crate::fstoolkit::image::sparse::SparseChunk::Crc(_) => {}
+                fs_toolkit::image::sparse::SparseChunk::Crc(_) => {}
             }
         }
         Ok(())

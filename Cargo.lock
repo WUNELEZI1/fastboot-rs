@@ -50,7 +50,56 @@ dependencies = [
 name = "fastboot-rs"
 version = "0.1.2"
 dependencies = [
+ "fs-toolkit",
  "nusb",
+]
+
+[[package]]
+name = "fs-toolkit"
+version = "0.1.0"
+dependencies = [
+ "fs-toolkit-archive",
+ "fs-toolkit-base",
+ "fs-toolkit-crypto",
+ "fs-toolkit-fs",
+ "fs-toolkit-image",
+]
+
+[[package]]
+name = "fs-toolkit-archive"
+version = "0.1.0"
+dependencies = [
+ "fs-toolkit-base",
+]
+
+[[package]]
+name = "fs-toolkit-base"
+version = "0.1.0"
+
+[[package]]
+name = "fs-toolkit-crypto"
+version = "0.1.0"
+dependencies = [
+ "fs-toolkit-base",
+]
+
+[[package]]
+name = "fs-toolkit-fs"
+version = "0.1.0"
+dependencies = [
+ "fs-toolkit-archive",
+ "fs-toolkit-base",
+ "fs-toolkit-crypto",
+ "fs-toolkit-image",
+]
+
+[[package]]
+name = "fs-toolkit-image"
+version = "0.1.0"
+dependencies = [
+ "fs-toolkit-archive",
+ "fs-toolkit-base",
+ "fs-toolkit-crypto",
 ]
 
 [[package]]

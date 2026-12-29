@@ -1,8 +1,9 @@
 # Project-level cargo configuration.
 #
-# This project has ZERO third-party dependencies (Win32 calls are declared in
-# src/winapi.rs, image/filesystem handling is in src/fstoolkit), so no vendor
-# directory or crates.io index is needed: `cargo build` works fully offline.
+# Windows has no third-party registry crates (Win32 calls are declared in
+# src/winapi.rs; image/filesystem handling comes from the sibling fs_toolkit-rs
+# checkout via a path dependency). Linux/macOS use vendored nusb. `cargo build`
+# works fully offline once ../fs_toolkit-rs and ./vendor are present.
 
 # Run Windows test binaries under wine on Linux development machines (see
 # scripts/run-wine*.sh). Real Windows / Windows CI runs them directly.
